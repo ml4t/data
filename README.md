@@ -1,14 +1,34 @@
 # ml4t-data
 
+[![CI](https://github.com/ml4t/data/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/ml4t/data/actions/workflows/ci.yml)
 [![PyPI](https://img.shields.io/pypi/v/ml4t-data)](https://pypi.org/project/ml4t-data/)
-[![Python 3.12-3.15](https://img.shields.io/badge/python-3.12--3.15-blue.svg)](https://www.python.org/downloads/)
-[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+[![Python](https://img.shields.io/pypi/pyversions/ml4t-data)](https://pypi.org/project/ml4t-data/)
+[![Downloads](https://static.pepy.tech/badge/ml4t-data/month)](https://pepy.tech/project/ml4t-data)
 
 Market data acquisition, storage, and update workflows for machine learning for trading.
 
 Use `ml4t-data` to fetch and validate market data, keep local datasets current, and provide
 repeatable inputs to research and trading workflows. It includes adapters for equities, futures,
 foreign exchange, crypto assets, macroeconomic series, factors, and prediction markets.
+
+## The ML4T library ecosystem
+
+Six libraries cover one workflow, from raw market data to a strategy running against a
+broker. They share the data, artifact, and lifecycle contracts in
+[`ml4t-specs`](https://github.com/ml4t/specs), and they are the libraries used throughout
+[Machine Learning for Trading, 3rd Edition](https://github.com/stefan-jansen/machine-learning-for-trading).
+
+![The six ML4T libraries arranged as one left-to-right workflow: market data, feature and label
+engineering, modeling, signal and strategy evaluation, backtesting, and live deployment](docs/images/ml4t_ecosystem_workflow_color.png)
+
+| Stage | Library | What it does |
+|---|---|---|
+| Data | `ml4t-data` (this repository) | Market data acquisition from 19+ providers behind one interface |
+| Signal | [`ml4t-engineer`](https://github.com/ml4t/engineer) | Features, labels, alternative bars, and leakage-safe datasets |
+| Models | [`ml4t-models`](https://github.com/ml4t/models) | Finance-native latent factors, SDFs, prediction, and portfolio learning |
+| Evaluation | [`ml4t-diagnostic`](https://github.com/ml4t/diagnostic) | Feature validation, strategy diagnostics, and the Deflated Sharpe Ratio |
+| Strategy | [`ml4t-backtest`](https://github.com/ml4t/backtest) | Event-driven backtesting with realistic execution |
+| Deployment | [`ml4t-live`](https://github.com/ml4t/live) | Live trading with broker integrations and risk checks |
 
 ## Installation
 
