@@ -99,7 +99,7 @@ dependencies = [
     # Utilities
     "structlog>=23.0.0",
     "platformdirs>=4.0.0",
-    "filelock>=4.2.1",
+    "filelock>=4.3.3",
     "rich>=13.0.0",
     "aiofiles>=23.0.0", # Async file I/O for async storage backends
     # Exchange calendars for session-aware operations
