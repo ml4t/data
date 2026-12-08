@@ -144,6 +144,35 @@ def _nearest_matching_year(short_year: int, digits: int, reference_year: int, sy
     return nearest[0]
 
 
+def merge_definition_snapshots(df: pl.DataFrame) -> pl.DataFrame:
+    """One row per contract, taken from the latest snapshot that lists it.
+
+    A contract is identified by its symbol and its expiration together. CME
+    symbols carry a one-digit year, so ``ESH6`` names both the March 2016 and
+    the March 2026 contract, and snapshots more than a decade apart list both.
+
+    Args:
+        df: Definition records from several snapshots, with ``snapshot_date``.
+
+    Returns:
+        The records with one row per contract, sorted by expiration.
+    """
+    if df.height == 0:
+        return df
+
+    if "snapshot_date" in df.columns:
+        df = df.sort("snapshot_date", descending=True)
+
+    key = [c for c in ("symbol", "expiration") if c in df.columns]
+    if key:
+        df = df.unique(subset=key, keep="first", maintain_order=True)
+
+    if "expiration" in df.columns:
+        df = df.sort("expiration")
+
+    return df
+
+
 def load_databento_definitions(
     product: str,
     storage_path: str | Path | None = None,

@@ -493,6 +493,31 @@ class TestDownloadProductDefinitions:
         df = pl.read_parquet(defn_path)
         assert len(df.filter(pl.col("symbol").str.contains("-"))) == 0
 
+    def test_download_definitions_keeps_a_symbol_reused_a_decade_later(self, tmp_path):
+        """Snapshots ten years apart list two different contracts named ESH6."""
+        config = FuturesConfig(storage_path=tmp_path, definition_dates=["2016-01-04", "2025-01-02"])
+        manager = FuturesDataManager(config)
+        manager.client = MagicMock()
+        expirations = {"2016-01-04": "2016-03-18", "2025-01-02": "2026-03-20"}
+
+        def side_effect(*args, **kwargs):
+            response = MagicMock()
+            response.to_df.return_value = pd.DataFrame(
+                {
+                    "symbol": ["ESH6"],
+                    "expiration": [pd.Timestamp(expirations[kwargs["start"]])],
+                }
+            )
+            return response
+
+        manager.client.timeseries.get_range.side_effect = side_effect
+
+        result = manager.download_product_definitions("ES")
+
+        written = pl.read_parquet(manager._get_definitions_path("ES"))
+        assert written["expiration"].dt.year().to_list() == [2016, 2026]
+        assert result["contracts"] == 2
+
     def test_download_definitions_handles_missing_product(self, manager_with_mock_client):
         """Test handling when product didn't exist at snapshot date."""
         manager, mock_client = manager_with_mock_client

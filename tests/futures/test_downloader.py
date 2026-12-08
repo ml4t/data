@@ -500,6 +500,32 @@ class TestDefinitionsDownloader:
             esh4 = merged.filter(pl.col("symbol") == "ESH4")
             assert esh4["snapshot_date"][0] == "2024-01-02"
 
+    def test_merge_keeps_a_symbol_reused_a_decade_later(self, temp_storage):
+        """ESH6 is the March 2016 and the March 2026 contract; both must survive."""
+        with patch("ml4t.data.futures.downloader.Historical"):
+            downloader = DefinitionsDownloader(
+                products=["ES"],
+                storage_path=temp_storage,
+                api_key="test_key",
+            )
+
+            df = pl.DataFrame(
+                {
+                    "symbol": ["ESH6", "ESH6", "ESH6"],
+                    "snapshot_date": ["2016-01-04", "2025-01-02", "2026-01-02"],
+                    "expiration": [
+                        datetime(2016, 3, 18),
+                        datetime(2026, 3, 20),
+                        datetime(2026, 3, 20),
+                    ],
+                }
+            )
+
+            merged = downloader._merge_definitions(df)
+
+            assert merged["expiration"].dt.year().to_list() == [2016, 2026]
+            assert merged["snapshot_date"].to_list() == ["2016-01-04", "2026-01-02"]
+
     def test_get_merged_definitions_empty(self, temp_storage):
         """Test get_merged_definitions when no data."""
         with patch("ml4t.data.futures.downloader.Historical"):
