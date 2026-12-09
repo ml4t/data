@@ -42,6 +42,7 @@ import yaml
 
 from ml4t.data.core.config import resolve_storage_path
 from ml4t.data.core.schemas import align_frames_for_concat
+from ml4t.data.futures.databento_parser import merge_definition_snapshots
 from ml4t.data.storage.data_profile import (
     DatasetProfile,
     generate_profile,
@@ -379,8 +380,7 @@ class FuturesDataManager:
 
         combined = combined.select(available_cols)
 
-        # Deduplicate by symbol, keeping latest snapshot
-        combined = combined.sort("snapshot_date", descending=True).unique("symbol")
+        combined = merge_definition_snapshots(combined)
         combined = combined.sort("expiration" if "expiration" in combined.columns else "symbol")
 
         # Save

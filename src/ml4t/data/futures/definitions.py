@@ -17,6 +17,7 @@ from databento import Historical
 from databento.common.error import BentoClientError, BentoServerError
 
 from .config import DefinitionsConfig
+from .databento_parser import merge_definition_snapshots
 
 logger = structlog.get_logger(__name__)
 
@@ -234,32 +235,8 @@ class DefinitionsDownloader:
         return merged_results
 
     def _merge_definitions(self, df: pl.DataFrame) -> pl.DataFrame:
-        """Merge and deduplicate definitions.
-
-        Keeps one row per symbol with the latest snapshot data.
-
-        Args:
-            df: Raw definitions from multiple snapshots.
-
-        Returns:
-            Deduplicated definitions with one row per symbol.
-        """
-        if df.height == 0:
-            return df
-
-        # Sort by snapshot date descending (latest first)
-        if "snapshot_date" in df.columns:
-            df = df.sort("snapshot_date", descending=True)
-
-        # Keep first occurrence of each symbol (latest snapshot)
-        if "symbol" in df.columns:
-            df = df.unique(subset=["symbol"], keep="first")
-
-        # Sort by expiration for readability
-        if "expiration" in df.columns:
-            df = df.sort("expiration")
-
-        return df
+        """Merge and deduplicate definitions; see `merge_definition_snapshots`."""
+        return merge_definition_snapshots(df)
 
     def get_merged_definitions(self) -> pl.DataFrame:
         """Load and merge all downloaded definitions.
