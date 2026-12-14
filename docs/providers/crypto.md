@@ -4,9 +4,9 @@ Cryptocurrency data is fragmented across venues, instrument types, and chains. P
 pair, quote currency, contract type, and symbol history. Aggregated prices can conceal venue
 closures, wash trading, and differences between spot, futures, perpetuals, and options.
 
-!!! note "Verified September 2026"
-    Entries were checked against the linked official product documentation. Coverage and access
-    depend on the vendor contract and can change.
+!!! note "Verification dates"
+    Most entries were checked against official product documentation in September 2026.
+    Hydromancer Reservoir was checked in December 2026. Coverage and access can change by vendor and plan.
 
 | Source and product | Coverage or history | Acquisition | Access | Material research caveat | ml4t-data provider |
 |--------------------|---------------------|-------------|--------|--------------------------|--------------------|
@@ -18,6 +18,7 @@ closures, wash trading, and differences between spot, futures, perpetuals, and o
 | [Coin Metrics market candles](coinmetrics.md) | Venue-specific spot OHLCV at supported frequencies | Exact timestamp-range API with pagination | Account entitlement; community candle catalog empty when checked October 23, 2026 | Candles require trades; scheduled absences can be legitimate no-trade intervals | `CoinMetricsProvider` |
 | [Kaiko Market Data](https://www.kaiko.com/products/market-data) | Centralized and decentralized venues, spot and derivatives, trades and order books | API, streaming, and cloud delivery | Institutional license | Venue and instrument history depend on the contracted product | No |
 | [Tardis.dev historical data](https://docs.tardis.dev/historical-data-details/overview) | Raw and normalized messages for centralized crypto exchanges, including closed venues | API and downloadable files | Commercial plan; limited samples | Reconstruction requires exchange-specific message semantics and snapshot handling | No |
+| [Hydromancer Reservoir](https://hydromancer.xyz/hyperliquid-historical-data) | Hyperliquid on-chain perpetuals, spot, and HIP-3 venues (fills, 1-second candles, liquidations, and L2/L4 order books from July 2025) | S3 Parquet archive (requester-pays), REST, and WebSocket APIs | Free public S3 archive (AWS requester-pays); API plans for live streams | Single-venue on-chain CLOB history starts July 28, 2025; S3 access requires AWS credentials for requester-pays | No |
 | [CoinAPI Market Data](https://www.coinapi.io/products/market-data-api/docs) | Multi-exchange spot and derivatives market data | REST, WebSocket, FIX, and files | API key; plan-dependent | Normalized symbols and aggregate feeds can hide exchange-specific contract details | No |
 
 On-chain metrics, developer activity, and social signals belong in the
