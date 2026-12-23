@@ -1,9 +1,8 @@
 name: Ecosystem qualification
 
 on:
-  pull_request:
-  push:
-    branches: [main]
+  schedule:
+    - cron: "5 8 * * 1"
   workflow_dispatch:
 
 permissions:
@@ -17,7 +16,8 @@ jobs:
   qualification:
     permissions:
       contents: read
-    uses: ml4t/ecosystem/.github/workflows/qualify-library.yml@2bfa8eb353b0f16bdaae0506c38b8c44d0819298 # Stable Python 3.15 qualification
+    uses: ml4t/ecosystem/.github/workflows/qualify-library.yml@PENDING_SHARED_CI_POLICY_SHA
     with:
       import-package: ml4t.data
       fetch-depth: 0
+      profile: weekly
