@@ -29,7 +29,9 @@ def repo(tmp_path: Path) -> Path:
     return tmp_path
 
 
-def run_selector(repo: Path, baseline: str, *, docs_only: str = "false", event="push") -> str:
+def run_selector(
+    repo: Path, baseline: str, *, docs_only: str = "false", event: str = "push"
+) -> str:
     event_path = repo / "event.json"
     output = repo / "github-output"
     payload = (
@@ -75,5 +77,18 @@ def test_renaming_storage_code_into_docs_retains_native_risk(repo: Path) -> None
     assert run_selector(repo, base, event="pull_request") == "native_risk=true"
 
 
+def test_dependency_lock_change_requests_native_runner_matrix(repo: Path) -> None:
+    base = git(repo, "rev-parse", "HEAD")
+    (repo / "uv.lock").write_text("version = 1\n", encoding="utf-8")
+    git(repo, "add", "uv.lock")
+    git(repo, "commit", "-m", "dependency update")
+    assert run_selector(repo, base) == "native_risk=true"
+
+
 def test_missing_baseline_conservatively_requests_native_runners(repo: Path) -> None:
     assert run_selector(repo, "0" * 40) == "native_risk=true"
+
+
+def test_invalid_docs_classification_fails_closed(repo: Path) -> None:
+    with pytest.raises(subprocess.CalledProcessError):
+        run_selector(repo, git(repo, "rev-parse", "HEAD"), docs_only="")
