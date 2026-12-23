@@ -107,8 +107,15 @@ jobs:
           uv run pytest tests/ -q -ra -W error::ResourceWarning
       - name: Audit locked dependencies
         run: |
-          uv export --locked --all-extras --all-groups --no-emit-project --no-hashes --output-file requirements-audit.txt
-          uv run pip-audit --requirement requirements-audit.txt
+          uv run --no-sync python scripts/audit_dependencies.py \
+            --output "$RUNNER_TEMP/dependency-audit"
+      - name: Retain strict dependency audit reports
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-dependency-audit
+          path: ${{ runner.temp }}/dependency-audit/
+          if-no-files-found: error
       - name: Build and verify documentation
         env:
           ML4T_DOCS_COMMIT: ${{ needs.preflight.outputs.commit }}
