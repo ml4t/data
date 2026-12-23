@@ -164,7 +164,13 @@ def test_release_rechecks_quality_docs_and_dependencies() -> None:
     assert "ruff format --check" in commands
     assert "ty check" in commands
     assert "mkdocs build --strict" in commands
-    assert "pip-audit --requirement" in commands
+    audit = next(
+        step for step in quality["steps"] if step.get("name") == "Audit locked dependencies"
+    )
+    assert "scripts/audit_dependencies.py" in audit["run"]
+    assert "--baseline-sha" not in audit["run"]
+    assert "continue-on-error" not in audit
+    assert "if" not in audit
 
 
 def test_public_provider_integrations_are_manually_reachable() -> None:
