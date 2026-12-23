@@ -34,8 +34,11 @@ def run_selector(
 ) -> str:
     event_path = repo / "event.json"
     output = repo / "github-output"
+    head = git(repo, "rev-parse", "HEAD")
     payload = (
-        {"before": baseline} if event == "push" else {"pull_request": {"base": {"sha": baseline}}}
+        {"before": baseline, "after": head}
+        if event == "push"
+        else {"pull_request": {"base": {"sha": baseline}, "head": {"sha": head}}}
     )
     event_path.write_text(json.dumps(payload), encoding="utf-8")
     subprocess.run(

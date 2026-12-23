@@ -64,7 +64,7 @@ jobs:
     needs: preflight
     permissions:
       contents: read
-    uses: ml4t/ecosystem/.github/workflows/qualify-library.yml@PENDING_SHARED_CI_POLICY_SHA
+    uses: ml4t/ecosystem/.github/workflows/qualify-library.yml@19a357686bb16cd8b1c2ec7366582f5d47136f57
     with:
       import-package: ml4t.data
       candidate-version: ${{ inputs.version }}

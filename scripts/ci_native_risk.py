@@ -12,9 +12,7 @@ NATIVE_FILES = frozenset(
         "pyproject.toml",
         "uv.lock",
         ".python-version",
-        ".github/workflows/ci.yml",
         ".github/workflows/compatibility.yml",
-        "scripts/ci_native_risk.py",
         "scripts/verify_distribution.py",
         "scripts/verify_bundle_migration.py",
         "src/ml4t/data/cli_interface.py",
@@ -57,25 +55,32 @@ def native_risk(paths: Iterable[str] | None) -> bool:
 def changed_paths(event_name: str, event: dict) -> list[str] | None:
     if event_name == "pull_request":
         baseline = event["pull_request"]["base"]["sha"]
+        head = event["pull_request"]["head"]["sha"]
     elif event_name == "push":
         baseline = event["before"]
+        head = event["after"]
     else:
         return None
-    if not re.fullmatch(r"[0-9a-f]{40}", baseline) or baseline == "0" * 40:
+    if not all(re.fullmatch(r"[0-9a-f]{40}", sha) and int(sha, 16) for sha in (baseline, head)):
         return None
-    # The default pull-request checkout is the candidate merge commit. The base
-    # must be an ancestor of that candidate; uncertainty requires native tests.
-    ancestry = subprocess.run(["git", "merge-base", "--is-ancestor", baseline, "HEAD"], check=False)
-    if ancestry.returncode != 0:
-        return None
-    diff = subprocess.run(
-        ["git", "diff", "--name-only", "--no-renames", "-z", baseline, "HEAD", "--"],
-        capture_output=True,
-        check=False,
+    checkout = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+    revisions = (
+        [f"{baseline}...{head}"] if event_name == "pull_request" else [f"{baseline}..{head}"]
     )
-    if diff.returncode != 0:
-        return None
-    return [os.fsdecode(path) for path in diff.stdout.split(b"\0") if path]
+    if checkout != head:
+        if event_name != "pull_request":
+            return None
+        parents = subprocess.check_output(["git", "show", "-s", "--format=%P", "HEAD"], text=True)
+        if parents.split() != [baseline, head]:
+            return None
+        revisions.append(f"{baseline}..{checkout}")
+    paths = []
+    for revision in revisions:
+        diff = subprocess.check_output(
+            ["git", "diff", "--name-only", "--no-renames", "-z", revision, "--"]
+        )
+        paths.extend(os.fsdecode(path) for path in diff.split(b"\0") if path)
+    return paths
 
 
 def main() -> None:
@@ -84,8 +89,11 @@ def main() -> None:
         raise ValueError("Invalid documentation-only classification")
     paths = None
     if docs_only == "false":
-        event = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_bytes())
-        paths = changed_paths(os.environ["GITHUB_EVENT_NAME"], event)
+        try:
+            event = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_bytes())
+            paths = changed_paths(os.environ["GITHUB_EVENT_NAME"], event)
+        except (KeyError, TypeError, ValueError, OSError, subprocess.CalledProcessError) as exc:
+            print(f"Uncertain native risk, require platform checks: {exc}")
     result = docs_only == "false" and native_risk(paths)
     with Path(os.environ["GITHUB_OUTPUT"]).open("a", encoding="utf-8") as output:
         output.write(f"native_risk={str(result).lower()}\n")

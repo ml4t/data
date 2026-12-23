@@ -33,7 +33,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: ml4t/ecosystem
-          ref: PENDING_SHARED_CI_POLICY_SHA
+          ref: 19a357686bb16cd8b1c2ec7366582f5d47136f57
           path: .ecosystem
           persist-credentials: false
       - name: Classify documentation-only changes
@@ -203,7 +203,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: ml4t/ecosystem
-          ref: PENDING_SHARED_CI_POLICY_SHA
+          ref: 19a357686bb16cd8b1c2ec7366582f5d47136f57
           path: .ecosystem
           persist-credentials: false
       - name: Require every applicable check
