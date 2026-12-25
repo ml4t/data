@@ -64,11 +64,12 @@ jobs:
     needs: preflight
     permissions:
       contents: read
-    uses: ml4t/ecosystem/.github/workflows/qualify-library.yml@2bfa8eb353b0f16bdaae0506c38b8c44d0819298 # Stable Python 3.15 qualification
+    uses: ml4t/ecosystem/.github/workflows/qualify-library.yml@19a357686bb16cd8b1c2ec7366582f5d47136f57
     with:
       import-package: ml4t.data
       candidate-version: ${{ inputs.version }}
       fetch-depth: 0
+      profile: native-release
 
   compatibility:
     name: Release Compatibility
