@@ -133,6 +133,15 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Check out the shared dependency audit evaluator
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ml4t/ecosystem
+          ref: 6a956c999a4e332f0d258cb474ffa841d74cd33e # shared dependency audit policy
+          path: .ecosystem
           persist-credentials: false
 
       - name: Install Python
@@ -149,10 +158,23 @@ jobs:
       - name: Install audit tooling
         run: uv sync --locked --dev
 
-      - name: Audit the complete locked environment
+      - name: Audit required and contributor dependency profiles
+        env:
+          BASELINE_SHA: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event.before }}
         run: |
-          uv export --locked --all-extras --all-groups --no-emit-project --no-hashes --output-file requirements-audit.txt
-          uv run pip-audit --requirement requirements-audit.txt
+          test -n "$BASELINE_SHA"
+          uv run --no-sync python scripts/audit_dependencies.py \
+            --baseline-sha "$BASELINE_SHA" \
+            --evaluator .ecosystem/scripts/dependency_audit.py \
+            --output "$RUNNER_TEMP/dependency-audit"
+
+      - name: Retain dependency audit reports and decisions
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dependency-audit
+          path: ${{ runner.temp }}/dependency-audit/
+          if-no-files-found: error
 
   bundle-migration:
     name: Installed bundle migration
