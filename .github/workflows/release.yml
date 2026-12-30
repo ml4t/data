@@ -231,13 +231,14 @@ jobs:
       - name: Create release from the published candidate
         env:
           GH_TOKEN: ${{ github.token }}
+          PREVIOUS_TAG: ${{ needs.preflight.outputs.previous-tag }}
         run: >-
           gh release create "v${{ needs.preflight.outputs.version }}"
           candidate/dist/* candidate/candidate.json
           --repo "${{ github.repository }}"
           --target "${{ needs.preflight.outputs.commit }}"
           --latest=false
-          --notes-start-tag "${{ needs.preflight.outputs.previous-tag }}"
+          --notes-start-tag "$PREVIOUS_TAG"
           --generate-notes
 
   post-publication:

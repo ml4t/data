@@ -40,7 +40,7 @@ def test_release_preflight_rejects_ambiguous_versions(version: str) -> None:
     assert version_failure(version) is not None
 
 
-@pytest.mark.parametrize("version", ["0.2.0", "0.5.0", "1.1.9"])
+@pytest.mark.parametrize("version", ["0.2.0", "0.5.0", "1.1.9", "1!0.1.9"])
 def test_release_preflight_rejects_other_release_series(version: str) -> None:
     """Prevents: maintenance code published as the newest version on PyPI."""
     assert version_failure(version) == "release version does not belong to 0.1.x"

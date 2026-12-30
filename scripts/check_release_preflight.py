@@ -41,7 +41,7 @@ def version_failure(value: str) -> str | None:
         or version.local is not None
     ):
         return "release version must be normalized X.Y.Z or X.Y.ZaN/X.Y.ZbN/X.Y.ZrcN"
-    if version.release[:2] != RELEASE_SERIES:
+    if version.epoch or version.release[:2] != RELEASE_SERIES:
         return f"release version does not belong to {RELEASE_BRANCH}"
     return None
 
