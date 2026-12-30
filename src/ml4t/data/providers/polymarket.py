@@ -35,7 +35,7 @@ import json
 import time
 from collections.abc import Iterator
 from datetime import UTC, date, datetime
-from math import isfinite
+from math import ceil, floor, isfinite
 from typing import Any, ClassVar
 
 import polars as pl
@@ -60,6 +60,7 @@ from ml4t.data.providers.prediction_markets import (
     empty_frame,
     parse_utc_timestamp,
     to_unix_seconds,
+    to_unix_time,
 )
 
 logger = structlog.get_logger()
@@ -576,6 +577,8 @@ class PolymarketProvider(BaseProvider):
             DataNotAvailableError: Polymarket holds history of the token in the range, but not
                 at the requested resolution back to its first sample.
         """
+        if self._next_bucket(start_seconds, bucket_seconds) + bucket_seconds > end_seconds + 1:
+            return []
         history = self._request_price_points(
             token_id, self.PERMANENT_BUCKET_SECONDS, {"interval": "max"}
         )
@@ -607,6 +610,10 @@ class PolymarketProvider(BaseProvider):
             if start_seconds <= t and t + bucket_seconds <= end_seconds + 1
         )
 
+    def _next_bucket(self, seconds: int, bucket_seconds: int) -> int:
+        """Return the start of the first bucket that does not begin before ``seconds``."""
+        return seconds + (self.BUCKET_ORIGIN - seconds) % bucket_seconds
+
     def _spacing_at(self, seconds: int) -> int:
         """Return the distance between permanent samples at a time."""
         if seconds < self.ARCHIVE_SPACING_UNTIL:
@@ -624,19 +631,19 @@ class PolymarketProvider(BaseProvider):
         """Return whether the finer samples are complete from ``start_seconds`` on.
 
         ``first`` is the permanent sample whose hours hold the first bucket of the range. The
-        server deletes samples oldest first, so one that survives before that bucket proves the
-        rest complete. Where the token has no sample in the three hours before ``first``, the
-        first fine price has to equal the permanent one, which is the first price observed.
-        That comparison misses one case: samples that expired in the first three hours after a
-        listing or a pause in trading, followed by the same price.
+        server deletes samples oldest first and in whole hours or days, so one that survives in
+        or before that bucket proves the rest complete. Where the token has no sample in the
+        three hours before ``first``, the first fine price has to equal the permanent one, which
+        is the first price observed. That comparison misses one case: samples that expired in
+        the first three hours after a listing or a pause in trading, followed by the same price.
         """
         if first < self.ARCHIVE_SPACING_UNTIL:
             return False
         width = self.PERMANENT_BUCKET_SECONDS
         start = first - width if first - width in history else first
         samples = self._request_price_windows(token_id, bucket_seconds, start, first + width - 1)
-        aligned_start = start_seconds + (self.BUCKET_ORIGIN - start_seconds) % bucket_seconds
-        if any(t < max(first, aligned_start) for t in samples):
+        aligned_start = self._next_bucket(start_seconds, bucket_seconds)
+        if any(t <= max(first, aligned_start) for t in samples):
             return True
         return start == first and bool(samples) and samples[min(samples)] == history[first]
 
@@ -651,7 +658,7 @@ class PolymarketProvider(BaseProvider):
         the one cut at its end with the settlement price.
         """
         width = self.PRICE_HISTORY_MAX_WINDOW_SECONDS // bucket_seconds * bucket_seconds
-        first = start_seconds + (self.BUCKET_ORIGIN - start_seconds) % bucket_seconds
+        first = self._next_bucket(start_seconds, bucket_seconds)
         stop = end_seconds + 1 - (end_seconds + 1 - self.BUCKET_ORIGIN) % bucket_seconds
         points: dict[int, float] = {}
         for window_start in range(first, stop, width):
@@ -1559,9 +1566,8 @@ class PolymarketProvider(BaseProvider):
             DataNotAvailableError: The token has history in the range that Polymarket no
                 longer holds at the requested step.
         """
-        start_seconds = to_unix_seconds(start, round_up=True)
-        end_seconds = to_unix_seconds(end)
-        if start_seconds is None or end_seconds is None or end_seconds < start_seconds:
+        start_time, end_time = to_unix_time(start), to_unix_time(end)
+        if start_time is None or end_time is None or end_time < start_time:
             raise DataValidationError(
                 provider="polymarket",
                 message="fetch_candles needs start and end, with end >= start",
@@ -1580,8 +1586,8 @@ class PolymarketProvider(BaseProvider):
             )
         points = self._fetch_price_points(
             token_id,
-            start_seconds,
-            end_seconds,
+            ceil(start_time),
+            floor(end_time),
             bucket_seconds=fidelity * 60,
             spacing_seconds=fidelity * 60,
         )

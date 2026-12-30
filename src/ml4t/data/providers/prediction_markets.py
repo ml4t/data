@@ -16,7 +16,6 @@ Normalized resolution columns:
 from __future__ import annotations
 
 from datetime import UTC, date, datetime
-from math import ceil
 from typing import Any
 
 import polars as pl
@@ -109,22 +108,18 @@ def parse_utc_timestamp(value: Any) -> datetime | None:
     return parsed.astimezone(UTC)
 
 
-def to_unix_seconds(
-    value: int | float | str | date | datetime | None, *, round_up: bool = False
-) -> int | None:
-    """Convert a timestamp argument to Unix seconds.
+def to_unix_time(value: int | float | str | date | datetime | None) -> float | None:
+    """Convert a timestamp argument to Unix time, with fractions of a second.
 
     Accepts Unix seconds, an ISO date or datetime string, or a date/datetime object. Naive
-    datetimes and dates are interpreted as UTC. A fraction of a second is cut off, or with
-    ``round_up`` counted as a full second.
+    datetimes and dates are interpreted as UTC.
     """
-    to_seconds = ceil if round_up else int
     if value is None:
         return None
     if isinstance(value, bool):
         raise TypeError("Timestamp must not be a boolean")
     if isinstance(value, int | float):
-        return to_seconds(value)
+        return value
     if isinstance(value, datetime):
         moment = value
     elif isinstance(value, date):
@@ -133,7 +128,13 @@ def to_unix_seconds(
         moment = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
     if moment.tzinfo is None:
         moment = moment.replace(tzinfo=UTC)
-    return to_seconds(moment.timestamp())
+    return moment.timestamp()
+
+
+def to_unix_seconds(value: int | float | str | date | datetime | None) -> int | None:
+    """Convert a timestamp argument (see ``to_unix_time``) to whole Unix seconds."""
+    moment = to_unix_time(value)
+    return None if moment is None else int(moment)
 
 
 def empty_frame(schema: dict[str, pl.DataType]) -> pl.DataFrame:

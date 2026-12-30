@@ -372,21 +372,50 @@ class TestCandles:
         with pytest.raises(DataNotAvailableError, match="no longer holds at this resolution"):
             provider.fetch_candles(RECENT_TOKEN, DEC_4 - 40 * DAY, DEC_4 - 30 * DAY)
 
-    def test_range_that_starts_after_the_oldest_sample_is_returned(self, provider, use_transport):
-        """Prevents: an error for a complete range, because the three-hour bucket it starts in
-        began before the oldest sample."""
-        permanent = _continuous_prices(DEC_4 - 90 * DAY)
-        recent = _continuous_prices(DEC_4 - 40 * DAY + 3600)
+    @pytest.mark.parametrize(("offset", "complete"), [(-60, False), (0, True), (60, True)])
+    @pytest.mark.parametrize("cutoff", [3 * 3600, 3600 + 60 * 7], ids=["at", "inside"])
+    def test_expiry_is_judged_at_the_first_returned_bucket(
+        self, provider, use_transport, cutoff, offset, complete
+    ):
+        """Prevents: an error for a complete range that starts at the oldest surviving sample or
+        after it, and a shortened range that starts one minute before it. The oldest sample
+        lies at the start of a stored three-hour sample or inside its hours."""
+        oldest = DEC_4 - 8 * DAY + cutoff
+        permanent = _continuous_prices(DEC_4 - 60 * DAY)
+        recent = _continuous_prices(oldest)
         use_transport(
             provider,
             lambda request: (permanent if "interval" in request.url.params else recent)(request),
         )
+        start = oldest + offset
 
-        candles = provider.fetch_candles(
-            RECENT_TOKEN, DEC_4 - 40 * DAY + 3600 + 1800, DEC_4 - 39 * DAY - 1
+        if complete:
+            candles = provider.fetch_candles(RECENT_TOKEN, start, start + 1199, 1)
+            assert candles["timestamp"].dt.epoch("s").to_list() == [
+                start + 60 * minute for minute in range(20)
+            ]
+        else:
+            with pytest.raises(DataNotAvailableError, match="no longer holds"):
+                provider.fetch_candles(RECENT_TOKEN, start, start + 1199, 1)
+
+    @pytest.mark.parametrize("day", ["2026-12-03", "2026-12-05"], ids=["expired", "retained"])
+    def test_range_without_a_complete_bucket_is_empty(self, provider, use_transport, day):
+        """Prevents: an ordered range inside one second refused as reversed or as expired, and a
+        reversed one accepted, because both bounds were rounded before they were compared."""
+        permanent = _continuous_prices(DEC_4 - 40 * DAY)
+        recent = _continuous_prices(DEC_4)
+        use_transport(
+            provider,
+            lambda request: (permanent if "interval" in request.url.params else recent)(request),
         )
+        early, late = f"{day}T00:00:00.250Z", f"{day}T00:00:00.750Z"
 
-        assert candles.height == 22
+        candles = provider.fetch_candles(RECENT_TOKEN, early, late, fidelity_minutes=1)
+
+        assert candles.is_empty()
+        assert candles.schema == pl.Schema(CANDLE_SCHEMA)
+        with pytest.raises(DataValidationError, match="end >= start"):
+            provider.fetch_candles(RECENT_TOKEN, late, early, fidelity_minutes=1)
 
     def test_no_price_from_before_a_fractional_start(self, provider, use_transport):
         """Prevents: a bucket that began half a second before ``start``."""
@@ -459,7 +488,7 @@ class TestCandles:
         use_transport(provider, lambda _: httpx.Response(200, json=page))
 
         with pytest.raises(DataValidationError, match="Malformed price point"):
-            provider.fetch_candles(RECENT_TOKEN, 0, 10)
+            provider.fetch_candles(RECENT_TOKEN, 0, DAY)
 
 
 @pytest.mark.usefixtures("recording_time")
