@@ -2,6 +2,10 @@
 
 ML4T Data supports 20+ live and specialized data providers, plus synthetic and testing providers.
 
+For the wider vendor landscape, including sources the library does not wrap, see
+[Market Data Sources](market_data.md), [Fundamental Data Sources](fundamentals.md) and
+[Alternative Data Sources](alternative_data.md).
+
 ## Provider Comparison
 
 | Provider | Asset Class | Free Tier | Async | API Key |
@@ -80,6 +84,7 @@ provider's capabilities before passing it to `DataManager` or `async_batch_load(
 | Foreign exchange | Oanda, Twelve Data, FXMacroData |
 | Economic series | FRED, FXMacroData |
 | Academic factors | Fama-French, AQR |
+| Equity fundamentals | Yahoo Finance, EODHD, Finnhub, Massive; other vendors and the SEC routes are compared in [Fundamental Data Sources](fundamentals.md) |
 
 Provider access, coverage, retention, and redistribution terms can differ by account tier. Confirm
 the provider page and the provider's current terms before selecting it for a production dataset.

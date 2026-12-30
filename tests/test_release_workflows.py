@@ -49,27 +49,30 @@ def test_publish_uses_only_the_validated_package_directory() -> None:
     publish = release["jobs"]["publish"]
 
     assert build["needs"] == [
+        "preflight",
         "ecosystem-qualification",
         "compatibility",
-        "provider-contracts",
         "quality",
     ]
-    assert publish["needs"] == "build"
+    assert publish["needs"] == ["preflight", "documentation"]
     assert publish["environment"] == "pypi"
     assert publish["permissions"] == {"contents": "read", "id-token": "write"}
 
     publish_action = next(
-        step for step in publish["steps"] if step.get("name") == "Publish to PyPI"
+        step
+        for step in publish["steps"]
+        if step.get("name") == "Publish through trusted publishing"
     )
-    assert publish_action["with"]["packages-dir"] == "dist/packages/"
+    assert publish_action["with"]["packages-dir"] == "candidate/dist/"
 
     github_release = release["jobs"]["github-release"]
     create_step = next(
         step
         for step in github_release["steps"]
-        if step.get("name") == "Create GitHub release with validated distributions"
+        if step.get("name") == "Create release from the published candidate"
     )
-    assert create_step["env"]["GH_REPO"] == "${{ github.repository }}"
+    assert create_step["env"]["GH_TOKEN"] == "${{ github.token }}"
+    assert "candidate/candidate.json" in create_step["run"]
 
 
 def test_compatibility_checkout_fetches_release_tags() -> None:
@@ -146,18 +149,11 @@ def test_provider_contract_dispatch_selects_exactly_one_job() -> None:
     assert "allow-paid-requests" not in inputs
 
 
-def test_release_requires_provider_contracts_for_the_tagged_commit() -> None:
+def test_live_provider_availability_does_not_block_package_releases() -> None:
     jobs = _load("release.yml")["jobs"]
-    verification = jobs["provider-contracts"]
-    step = next(
-        step
-        for step in verification["steps"]
-        if step.get("name") == "Require successful live contracts for this commit"
-    )
 
-    assert verification["permissions"] == {"actions": "read", "contents": "read"}
-    assert step["env"]["RELEASE_COMMIT"] == "${{ github.sha }}"
-    assert "verify_provider_contract_runs.py" in step["run"]
+    assert "provider-contracts" not in jobs
+    assert "provider-contracts" not in jobs["build"]["needs"]
 
 
 def test_release_rechecks_quality_docs_and_dependencies() -> None:
