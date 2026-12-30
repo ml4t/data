@@ -577,7 +577,8 @@ class PolymarketProvider(BaseProvider):
             DataNotAvailableError: Polymarket holds history of the token in the range, but not
                 at the requested resolution back to its first sample.
         """
-        if self._next_bucket(start_seconds, bucket_seconds) + bucket_seconds > end_seconds + 1:
+        start_seconds = self._next_bucket(start_seconds, bucket_seconds)
+        if start_seconds + bucket_seconds > end_seconds + 1:
             return []
         history = self._request_price_points(
             token_id, self.PERMANENT_BUCKET_SECONDS, {"interval": "max"}
@@ -628,7 +629,7 @@ class PolymarketProvider(BaseProvider):
         start_seconds: int,
         bucket_seconds: int,
     ) -> bool:
-        """Return whether the finer samples are complete from ``start_seconds`` on.
+        """Return whether the finer samples are complete from the bucket at ``start_seconds`` on.
 
         ``first`` is the permanent sample whose hours hold the first bucket of the range. The
         server deletes samples oldest first and in whole hours or days, so one that survives in
@@ -642,8 +643,7 @@ class PolymarketProvider(BaseProvider):
         width = self.PERMANENT_BUCKET_SECONDS
         start = first - width if first - width in history else first
         samples = self._request_price_windows(token_id, bucket_seconds, start, first + width - 1)
-        aligned_start = self._next_bucket(start_seconds, bucket_seconds)
-        if any(t <= max(first, aligned_start) for t in samples):
+        if any(t <= max(first, start_seconds) for t in samples):
             return True
         return start == first and bool(samples) and samples[min(samples)] == history[first]
 

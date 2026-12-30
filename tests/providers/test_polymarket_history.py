@@ -398,6 +398,21 @@ class TestCandles:
             with pytest.raises(DataNotAvailableError, match="no longer holds"):
                 provider.fetch_candles(RECENT_TOKEN, start, start + 1199, 1)
 
+    def test_expiry_is_judged_after_the_start_is_aligned(self, provider, use_transport):
+        """Prevents: an error for a start at 02:30 when the first hourly bucket, 03:00, is the
+        oldest surviving sample and the first of the next stored three-hour sample."""
+        oldest = DEC_4 + 3 * 3600
+        permanent = _continuous_prices(DEC_4 - 40 * DAY)
+        recent = _continuous_prices(oldest)
+        use_transport(
+            provider,
+            lambda request: (permanent if "interval" in request.url.params else recent)(request),
+        )
+
+        candles = provider.fetch_candles(RECENT_TOKEN, oldest - 1800, oldest + 7199, 60)
+
+        assert candles["timestamp"].dt.epoch("s").to_list() == [oldest, oldest + 3600]
+
     @pytest.mark.parametrize("day", ["2026-12-03", "2026-12-05"], ids=["expired", "retained"])
     def test_range_without_a_complete_bucket_is_empty(self, provider, use_transport, day):
         """Prevents: an ordered range inside one second refused as reversed or as expired, and a
