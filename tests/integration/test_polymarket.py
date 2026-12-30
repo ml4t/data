@@ -549,12 +549,20 @@ class TestPolymarketResolvedHistory:
         with pytest.raises(DataNotAvailableError, match="no longer holds"):
             provider.fetch_candles(old["yes_token_id"], "2025-12-01", "2025-12-20")
 
+    def test_recent_hourly_prices_span_windows(self, provider):
+        """Prevents: hourly history cut at one 15-day window."""
         now = datetime.now(UTC)
-        market = provider.iter_markets(
+        markets = provider.iter_markets(
             closed=False, min_volume=10_000_000, end_date_min=now + timedelta(days=30)
         )
-        token = json.loads(next(market)["clobTokenIds"])[0]
-        candles = provider.fetch_candles(token, now - timedelta(days=20), now)
+        created = now - timedelta(days=30)
+        market = next((m for m in markets if m["createdAt"] < created.isoformat()), None)
+        if market is None:
+            pytest.skip("no liquid open market is older than 30 days")
+
+        candles = provider.fetch_candles(
+            json.loads(market["clobTokenIds"])[0], now - timedelta(days=20), now
+        )
 
         assert candles.height > 15 * 24  # more than one 15-day window of hourly samples
         assert candles["price"].is_between(0.0, 1.0).all()

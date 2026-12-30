@@ -173,7 +173,12 @@ class PolymarketProvider(BaseProvider):
     # outside 60..86400 seconds (HTTP 400), and returns at most 10,000 points per page.
     PRICE_HISTORY_MAX_WINDOW_SECONDS: ClassVar[int] = 15 * 86_400
     PRICE_HISTORY_PAGE_SIZE: ClassVar[int] = 10_000
-    PRICE_HISTORY_MAX_BUCKET_SECONDS: ClassVar[int] = 86_400
+    # Sampling steps in minutes whose boundaries fit the stored samples. For other steps the
+    # server returns a price from inside the bucket as its first one (measured 2026-12-30).
+    CANDLE_FIDELITIES: ClassVar[tuple[int, ...]] = (
+        *(1, 2, 3, 4, 5, 10, 15, 20, 30, 60, 90),
+        *(180, 360, 720, 1440),
+    )
 
     # Buckets of three hours and more are kept permanently; finer ones expire after weeks.
     PERMANENT_BUCKET_SECONDS: ClassVar[int] = 10_800
@@ -574,46 +579,71 @@ class PolymarketProvider(BaseProvider):
         history = self._request_price_points(
             token_id, self.PERMANENT_BUCKET_SECONDS, {"interval": "max"}
         )
-        permanent = {t: p for t, p in history.items() if start_seconds <= t <= end_seconds}
-        first = min(permanent, default=None)
-        if bucket_seconds >= self.PERMANENT_BUCKET_SECONDS:
-            if (
-                first is not None
-                and first < self.ARCHIVE_SPACING_UNTIL
-                and spacing_seconds < self.ARCHIVE_SPACING_SECONDS
-            ):
-                raise self._resolution_unavailable(
-                    token_id, start_seconds, end_seconds, spacing_seconds, first
-                )
-            tail_start = max(start_seconds, max(history, default=0) + self.PERMANENT_BUCKET_SECONDS)
-            permanent |= self._fetch_recent_points(token_id, tail_start, end_seconds)
-            points = self._first_per_bucket(permanent, bucket_seconds)
-            return sorted((t, p) for t, p in points.items() if t >= start_seconds)
-
-        if first is not None and not self._request_price_windows(
-            token_id, bucket_seconds, first, first + self.PERMANENT_BUCKET_SECONDS - 1
+        width = self.PERMANENT_BUCKET_SECONDS
+        first = min(
+            (t for t in history if t <= end_seconds and t + self._spacing_at(t) > start_seconds),
+            default=None,
+        )
+        if first is not None and not (
+            self._has_fine_samples(token_id, history, first, bucket_seconds)
+            if bucket_seconds < width
+            else self._spacing_at(first) <= max(spacing_seconds, width)
         ):
             raise self._resolution_unavailable(
-                token_id, start_seconds, end_seconds, bucket_seconds, first
+                token_id, start_seconds, end_seconds, spacing_seconds, first
             )
-        return sorted(
-            self._request_price_windows(
+        if bucket_seconds < width:
+            points = self._request_price_windows(
                 token_id, bucket_seconds, start_seconds, end_seconds
-            ).items()
+            )
+            return sorted(points.items())
+
+        history |= self._fetch_recent_points(
+            token_id, max(start_seconds, max(history, default=0) + width), end_seconds
         )
+        return sorted(
+            (t, price)
+            for t, price in self._first_per_bucket(history, bucket_seconds).items()
+            if start_seconds <= t and t + bucket_seconds <= end_seconds + 1
+        )
+
+    def _spacing_at(self, seconds: int) -> int:
+        """Return the distance between permanent samples at a time."""
+        if seconds < self.ARCHIVE_SPACING_UNTIL:
+            return self.ARCHIVE_SPACING_SECONDS
+        return self.PERMANENT_BUCKET_SECONDS
+
+    def _has_fine_samples(
+        self, token_id: str, history: dict[int, float], first: int, bucket_seconds: int
+    ) -> bool:
+        """Return whether the finer samples are complete from the permanent sample ``first`` on.
+
+        The server deletes samples oldest first, so they are complete if the three hours before
+        still have some. Where the token has no sample in those hours, the first fine price
+        after ``first`` has to equal the permanent one, which is the first price observed.
+        """
+        if first < self.ARCHIVE_SPACING_UNTIL:
+            return False
+        width = self.PERMANENT_BUCKET_SECONDS
+        start = first - width if first - width in history else first
+        samples = self._request_price_windows(token_id, bucket_seconds, start, first + width - 1)
+        if start < first:
+            return any(t < first for t in samples)
+        return bool(samples) and samples[min(samples)] == history[first]
 
     def _request_price_windows(
         self, token_id: str, bucket_seconds: int, start_seconds: int, end_seconds: int
     ) -> dict[int, float]:
-        """Return the samples of a closed range, requested in windows of at most 15 days.
+        """Return the buckets that lie inside a closed range, in windows of at most 15 days.
 
-        Windows begin and end on bucket boundaries. The server prices a bucket that a window
-        cuts at its start from the remainder only, and replaces the one cut at its end with the
-        settlement price.
+        A bucket that ends after the range is left out, because its price may have been
+        observed after ``end_seconds``. Windows begin and end on bucket boundaries: the server
+        prices a bucket that a window cuts at its start from the remainder only, and replaces
+        the one cut at its end with the settlement price.
         """
         width = self.PRICE_HISTORY_MAX_WINDOW_SECONDS // bucket_seconds * bucket_seconds
-        first = start_seconds - (start_seconds - self.BUCKET_ORIGIN) % bucket_seconds
-        stop = end_seconds + bucket_seconds - (end_seconds - self.BUCKET_ORIGIN) % bucket_seconds
+        first = start_seconds + (self.BUCKET_ORIGIN - start_seconds) % bucket_seconds
+        stop = end_seconds + 1 - (end_seconds + 1 - self.BUCKET_ORIGIN) % bucket_seconds
         points: dict[int, float] = {}
         for window_start in range(first, stop, width):
             points |= self._request_price_points(
@@ -621,7 +651,7 @@ class PolymarketProvider(BaseProvider):
                 bucket_seconds,
                 {"start": window_start, "end": min(window_start + width, stop)},
             )
-        return {t: p for t, p in points.items() if start_seconds <= t <= end_seconds}
+        return {t: p for t, p in points.items() if first <= t < stop}
 
     def _fetch_recent_points(
         self, token_id: str, start_seconds: int, end_seconds: int
@@ -1504,12 +1534,14 @@ class PolymarketProvider(BaseProvider):
                 ``fetch_markets``).
             start: Range start (Unix seconds, ISO string, date or datetime; naive is UTC).
             end: Range end, inclusive.
-            fidelity_minutes: Sampling step in minutes (1 to 1440).
+            fidelity_minutes: Sampling step in minutes, one of ``CANDLE_FIDELITIES``.
 
         Returns:
             DataFrame with ``CANDLE_SCHEMA`` columns: ``timestamp`` (UTC), ``token_id`` and
             ``price`` (the token's price, 0-1), one row per sample, sorted. The timestamp is
-            the start of the sampling bucket and the price the first one observed in it.
+            the start of the sampling bucket and the price the first one observed in it, so
+            the price is known only once the bucket has ended. Buckets that reach beyond
+            ``start`` or ``end`` are left out.
             These are price samples, not OHLC bars, and carry no volume. The settlement price
             of a resolved market is not a sample; see ``fetch_markets``. An unknown token or a
             range without trading yields an empty frame.
@@ -1527,10 +1559,13 @@ class PolymarketProvider(BaseProvider):
                 field="start",
             )
         fidelity = int(fidelity_minutes)
-        if not 1 <= fidelity <= self.PRICE_HISTORY_MAX_BUCKET_SECONDS // 60:
+        if fidelity not in self.CANDLE_FIDELITIES:
             raise DataValidationError(
                 provider="polymarket",
-                message=f"fidelity_minutes must be between 1 and 1440, got {fidelity_minutes}",
+                message=(
+                    f"fidelity_minutes must be one of {self.CANDLE_FIDELITIES}, "
+                    f"got {fidelity_minutes}"
+                ),
                 field="fidelity_minutes",
                 value=fidelity_minutes,
             )

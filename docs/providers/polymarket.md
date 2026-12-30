@@ -205,8 +205,11 @@ null. `iter_markets()` yields the raw Gamma dictionaries instead.
 
 `fetch_candles(token_id, start, end, fidelity_minutes=60)` returns `timestamp` (UTC), `token_id`
 and `price`, one row per price sample. A sample is the first price observed in its time bucket,
-stamped at the start of the bucket; samples are not OHLC bars. `fetch_ohlcv()` builds its bars from
-the same samples, so its `volume` counts samples and is not traded volume.
+stamped at the start of the bucket, so it is known only once the bucket has ended. Buckets that
+reach beyond `start` or `end` are left out. `fidelity_minutes` is 1, 2, 3, 4, 5, 10, 15, 20, 30,
+60, 90, 180, 360, 720 or 1440: for other steps the API returns a later price of the bucket as its
+first. A bucket without an observation has no row. Samples are not OHLC bars. `fetch_ohlcv()`
+builds its bars from the same samples, so its `volume` counts samples and is not traded volume.
 
 Both methods read the Data API's `GET /v2/prices-history`. Polymarket deletes fine samples after a
 while and keeps only coarse ones permanently:

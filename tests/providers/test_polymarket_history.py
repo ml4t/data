@@ -297,7 +297,7 @@ class TestCandles:
 
         candles = provider.fetch_candles(RECENT_TOKEN, start, end, fidelity_minutes=60)
 
-        hours = [t for t in range(DEC_4 - 90 * DAY, end + 1, 3600) if t >= start]
+        hours = [t for t in range(DEC_4 - 90 * DAY, end + 1 - 3599, 3600) if t >= start]
         assert candles["timestamp"].dt.epoch("s").to_list() == hours
         assert candles["price"].to_list() == [_price_at(t) for t in hours]
         windows = [r for r in requests if "interval" not in r.url.params][1:]
@@ -323,26 +323,54 @@ class TestCandles:
         """Prevents: the outcome entering past prices.
 
         The range ends on 2026-12-04 at 16:20, two days before the market resolved, and the
-        server still closes the window with the settlement price 1.0. In a window that ends at
-        16:20 that price takes the place of the 16:00 sample.
+        server still closes the window with the settlement price 1.0.
         """
         window = _recorded_points(
-            RECENT_TOKEN, start=str(DEC_4), end=str(DEC_4 + 17 * 3600), bucket_seconds="3600"
+            RECENT_TOKEN, start=str(DEC_4), end=str(DEC_4 + 16 * 3600), bucket_seconds="3600"
         )
         assert (window[-1]["price"], window[-1]["resolution_seconds"]) == (1.0, 0)
         use_transport(provider, _recorded_prices)
 
         candles = provider.fetch_candles(RECENT_TOKEN, DEC_4, DEC_4 + 16 * 3600 + 1200)
 
-        assert candles.height == 17
         assert candles["price"].to_list() == [point["price"] for point in window[:-1]]
 
-    def test_expired_resolution_raises(self, provider, use_transport):
+    @pytest.mark.parametrize(("fidelity", "hours"), [(60, 16), (180, 15), (720, 12)])
+    def test_no_price_from_after_the_end(self, provider, use_transport, fidelity, hours):
+        """Prevents: look-ahead through the bucket that ``end`` cuts, whose first price may
+        have been observed after ``end``."""
+        use_transport(provider, _recorded_prices)
+
+        candles = provider.fetch_candles(
+            RECENT_TOKEN, DEC_4, DEC_4 + 16 * 3600 + 1200, fidelity_minutes=fidelity
+        )
+
+        ends = candles["timestamp"].dt.epoch("s") + fidelity * 60
+        assert ends.max() == DEC_4 + hours * 3600
+
+    @pytest.mark.parametrize(
+        ("start", "end"), [(0, DAY - 1), (1, 3 * 3600 - 1)], ids=["day", "inside three hours"]
+    )
+    def test_expired_resolution_raises(self, provider, use_transport, start, end):
         """Prevents: an empty or shortened frame where the one-minute samples have expired."""
         use_transport(provider, _recorded_prices)
 
         with pytest.raises(DataNotAvailableError, match="no longer holds at this resolution"):
-            provider.fetch_candles(RECENT_TOKEN, DEC_4, DEC_4 + DAY - 1, fidelity_minutes=1)
+            provider.fetch_candles(RECENT_TOKEN, DEC_4 + start, DEC_4 + end, fidelity_minutes=1)
+
+    @pytest.mark.parametrize("listed", [DEC_4 - 90 * DAY, DEC_4 - 40 * DAY])
+    def test_expiry_inside_the_first_three_hours_raises(self, provider, use_transport, listed):
+        """Prevents: a range that lost its first hours, because later samples of the same
+        three-hour bucket still exist. The token has older history, or starts there."""
+        permanent = _continuous_prices(listed)
+        recent = _continuous_prices(DEC_4 - 40 * DAY + 2 * 3600)
+        use_transport(
+            provider,
+            lambda request: (permanent if "interval" in request.url.params else recent)(request),
+        )
+
+        with pytest.raises(DataNotAvailableError, match="no longer holds at this resolution"):
+            provider.fetch_candles(RECENT_TOKEN, DEC_4 - 40 * DAY, DEC_4 - 30 * DAY)
 
     def test_partly_expired_range_raises(self, provider, use_transport):
         """Prevents: a panel that starts weeks after the requested start without an error."""
@@ -355,8 +383,8 @@ class TestCandles:
 
         with pytest.raises(DataNotAvailableError, match="from 2026-09-05T00:00:00Z that"):
             provider.fetch_candles(RECENT_TOKEN, DEC_4 - 90 * DAY, DEC_4 - 40 * DAY)
-        kept = provider.fetch_candles(RECENT_TOKEN, DEC_4 - 30 * DAY, DEC_4 - 29 * DAY)
-        assert kept.height == 25
+        kept = provider.fetch_candles(RECENT_TOKEN, DEC_4 - 29 * DAY, DEC_4 - 28 * DAY)
+        assert kept.height == 24
 
     def test_archive_spacing_wider_than_step_raises(self, provider, use_transport):
         """Prevents: twelve-hourly samples returned as if they were the three-hourly history."""
@@ -364,13 +392,19 @@ class TestCandles:
 
         with pytest.raises(DataNotAvailableError, match="10800-second"):
             provider.fetch_candles(ARCHIVED_TOKEN, "2026-05-06", "2026-06-04", 180)
+        with pytest.raises(DataNotAvailableError, match="no longer holds"):
+            provider.fetch_candles(ARCHIVED_TOKEN, "2026-05-10T01:00", "2026-05-10T11:00", 60)
 
-    def test_fidelity_beyond_a_day_is_rejected(self, provider, use_transport):
-        """Prevents: a step the API answers with HTTP 400 reaching it."""
+    @pytest.mark.parametrize("fidelity", [0, 45, 240, 1441])
+    def test_steps_that_do_not_fit_the_samples_are_rejected(
+        self, provider, use_transport, fidelity
+    ):
+        """Prevents: buckets whose price is not the first one observed in them, such as 21:00
+        for a four-hour bucket that starts at 20:00."""
         requests = use_transport(provider, _recorded_prices)
 
-        with pytest.raises(DataValidationError, match="between 1 and 1440"):
-            provider.fetch_candles(RECENT_TOKEN, DEC_4, DEC_4 + DAY, fidelity_minutes=1441)
+        with pytest.raises(DataValidationError, match="must be one of"):
+            provider.fetch_candles(RECENT_TOKEN, DEC_4, DEC_4 + DAY, fidelity_minutes=fidelity)
         assert requests == []
 
     def test_window_too_long_surfaces_as_error(self, provider, use_transport, monkeypatch):
@@ -450,16 +484,11 @@ class TestFetchOhlcvPastRanges:
         That series ended at 09:00 when the market was recorded at 17:18.
         """
         requests = use_transport(provider, _recorded_prices)
-        midnight = datetime(2026, 12, 30, tzinfo=UTC).timestamp()
 
-        bars = provider.fetch_candles(
-            LIVE_TOKEN, midnight, PRICES["live_recorded_at"], fidelity_minutes=180
-        )
+        bars = provider.fetch_ohlcv(LIVE_TOKEN, "2026-12-30", "2026-12-31")
 
-        assert [t.hour for t in bars["timestamp"]] == [0, 3, 6, 9, 12, 15]
-        assert bars["price"][3] == 0.098
-        assert bars["price"][4] == 0.055  # the first five-minute sample after 12:00
-        assert bars["price"][5] == 0.0595  # the first five-minute sample after 15:00
+        # Stored samples until 09:00, then the first five-minute ones after 12:00 and 15:00.
+        assert bars.select("close", "volume").rows() == [(0.0595, 6.0)]
         assert len(requests) == 2
 
     def test_pages_are_followed_to_the_end(self, provider, use_transport, monkeypatch):
