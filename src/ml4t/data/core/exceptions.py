@@ -215,6 +215,7 @@ class DataNotAvailableError(ProviderError):
         end: str | None = None,
         frequency: str | None = None,
         details: dict[str, Any] | None = None,
+        reason: str | None = None,
     ) -> None:
         """
         Initialize data not available error.
@@ -226,12 +227,15 @@ class DataNotAvailableError(ProviderError):
             end: End date
             frequency: Data frequency
             details: Optional error details
+            reason: Why the data is missing and what to request instead
         """
         message = f"No data available for {symbol}"
         if start and end:
             message += f" from {start} to {end}"
         if frequency:
             message += f" at {frequency} frequency"
+        if reason:
+            message += f": {reason}"
 
         if details is None:
             details = {}

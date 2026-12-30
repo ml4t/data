@@ -11,7 +11,7 @@ Requirements:
 Test Coverage:
     - List markets (Gamma API)
     - Get market by slug
-    - Fetch price history (CLOB API)
+    - Fetch price history (Data API)
     - Symbol resolution (slug → token_id)
     - Both outcomes fetching
     - Market search
@@ -24,13 +24,18 @@ IMPORTANT:
 
 import json
 import time
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
 
 import polars as pl
 import pytest
 
-from ml4t.data.core.exceptions import SymbolNotFoundError
+from ml4t.data.core.exceptions import DataNotAvailableError, SymbolNotFoundError
 from ml4t.data.providers.polymarket import PolymarketProvider
+
+CLOB_RECORDING = (
+    Path(__file__).parents[1] / "providers/fixtures/polymarket/clob_prices_history.json"
+)
 
 
 def _has_clob_tokens(market: dict) -> bool:
@@ -203,7 +208,7 @@ class TestPolymarketProvider:
         if not slug:
             pytest.skip("Market has no slug")
 
-        # Fetch last 7 days (API has date range limits for hourly granularity)
+        # Fetch last 7 days
         end_date = datetime.now().strftime("%Y-%m-%d")
         start_date = (datetime.now() - timedelta(days=7)).strftime("%Y-%m-%d")
 
@@ -289,7 +294,7 @@ class TestPolymarketProvider:
         if not slug:
             pytest.skip("Market has no slug")
 
-        # Use 7-day range (API has date range limits)
+        # Use 7-day range
         end_date = datetime.now().strftime("%Y-%m-%d")
         start_date = (datetime.now() - timedelta(days=7)).strftime("%Y-%m-%d")
 
@@ -392,7 +397,7 @@ class TestPolymarketProvider:
         if not slug:
             pytest.skip("Market has no slug")
 
-        # Use 7-day range (API has date range limits for hourly granularity)
+        # Use 7-day range
         end_date = datetime.now().strftime("%Y-%m-%d")
         start_date = (datetime.now() - timedelta(days=7)).strftime("%Y-%m-%d")
 
@@ -435,7 +440,7 @@ class TestPolymarketProvider:
         if not slug:
             pytest.skip("Market has no slug")
 
-        # Use 7-day range (API has date range limits for hourly granularity)
+        # Use 7-day range
         end_date = datetime.now().strftime("%Y-%m-%d")
         start_date = (datetime.now() - timedelta(days=7)).strftime("%Y-%m-%d")
 
@@ -488,7 +493,7 @@ class TestPolymarketResolvedHistory:
     """Live smoke checks for resolved-market listing, windowed price history and trades.
 
     Uses "Russia x Ukraine ceasefire in 2025?" (resolved No on 2026-01-01).
-    API calls: about 8 (one keyset page, two price windows, a few trade pages).
+    API calls: about 12 (keyset pages, price windows, a few trade pages).
     """
 
     CONDITION_ID = "0x8ee2f1640386310eb5e7ffa596ba9335f2d324e303d21b0dfea6998874445791"
@@ -516,18 +521,44 @@ class TestPolymarketResolvedHistory:
         assert market["tags"]
         print({key: market[key] for key in ("question", "result", "settlement_ts", "tags")})
 
-    def test_hourly_prices_before_resolution_span_windows(self, provider):
+    def test_daily_bars_match_the_retired_clob_history(self, provider):
+        """Prevents: a retired endpoint, or v2 samples that mean something else than v1's.
+
+        The fixture holds the hourly samples the CLOB served for 2025-06-01 before its price
+        history was retired.
+        """
+        recorded = json.loads(CLOB_RECORDING.read_text())["response"]["history"]
+        clob = {point["t"] // 3600 * 3600: point["p"] for point in recorded}
         market = self._ceasefire(provider)
-        end = market["settlement_ts"]
 
         candles = provider.fetch_candles(
-            market["yes_token_id"], end - timedelta(days=20), end, fidelity_minutes=60
+            market["yes_token_id"], "2025-06-01", "2025-06-01T23:59:59Z", fidelity_minutes=720
         )
+        bars = provider.fetch_ohlcv(market["yes_token_id"], "2025-01-01", "2026-01-31")
+
+        samples = dict(zip(candles["timestamp"].dt.epoch("s"), candles["price"]))
+        assert len(samples) == 2
+        assert samples == {seconds: clob[seconds] for seconds in samples}
+        assert bars.height > 300
+        assert bars["close"][-1] > 0.0  # a traded price, not the settlement at 0
+        print(f"{bars.height} daily bars, last {bars['close'][-1]}")
+
+    def test_hourly_prices_expire_loudly(self, provider):
+        """Prevents: a short hourly panel for a range Polymarket no longer holds at that step."""
+        old = self._ceasefire(provider)
+        with pytest.raises(DataNotAvailableError, match="no longer holds"):
+            provider.fetch_candles(old["yes_token_id"], "2025-12-01", "2025-12-20")
+
+        now = datetime.now(UTC)
+        market = provider.iter_markets(
+            closed=False, min_volume=10_000_000, end_date_min=now + timedelta(days=30)
+        )
+        token = json.loads(next(market)["clobTokenIds"])[0]
+        candles = provider.fetch_candles(token, now - timedelta(days=20), now)
 
         assert candles.height > 15 * 24  # more than one 15-day window of hourly samples
         assert candles["price"].is_between(0.0, 1.0).all()
         assert candles["timestamp"].is_sorted()
-        print(f"{candles.height} hourly prices, last {candles['price'][-1]}")
 
     def test_trades_near_resolution(self, provider):
         trades = provider.fetch_trades(
