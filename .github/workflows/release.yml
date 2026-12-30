@@ -33,6 +33,7 @@ jobs:
       commit: ${{ steps.identity.outputs.commit }}
       tree: ${{ steps.identity.outputs.tree }}
       version: ${{ steps.identity.outputs.version }}
+      previous-tag: ${{ steps.identity.outputs.previous-tag }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -57,6 +58,7 @@ jobs:
             echo "commit=${{ inputs.candidate-sha }}"
             echo "tree=$(git rev-parse 'HEAD^{tree}')"
             echo "version=${{ inputs.version }}"
+            echo "previous-tag=$(git describe --tags --abbrev=0 --match 'v0.1.*')"
           } >> "$GITHUB_OUTPUT"
 
   ecosystem-qualification:
@@ -64,7 +66,7 @@ jobs:
     needs: preflight
     permissions:
       contents: read
-    uses: ml4t/ecosystem/.github/workflows/qualify-library.yml@955d8ce160c48b6907bc67ca90db219ebe7acfb9 # 2026-09-19 policy snapshot
+    uses: ml4t/ecosystem/.github/workflows/qualify-library.yml@066dc737a879faea51a5b8a900315441712ea89a # 2026-09-25 policy snapshot
     with:
       import-package: ml4t.data
       prerelease-exception: python-315-polars
@@ -235,7 +237,7 @@ jobs:
           --repo "${{ github.repository }}"
           --target "${{ needs.preflight.outputs.commit }}"
           --latest=false
-          --notes-start-tag v0.1.8
+          --notes-start-tag "${{ needs.preflight.outputs.previous-tag }}"
           --generate-notes
 
   post-publication:

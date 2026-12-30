@@ -14,6 +14,7 @@ from dataclasses import dataclass
 from packaging.version import InvalidVersion, Version
 
 RELEASE_BRANCH = "0.1.x"
+RELEASE_SERIES = (0, 1)
 COMMIT_PATTERN = re.compile(r"[0-9a-f]{40}")
 
 
@@ -40,6 +41,8 @@ def version_failure(value: str) -> str | None:
         or version.local is not None
     ):
         return "release version must be normalized X.Y.Z or X.Y.ZaN/X.Y.ZbN/X.Y.ZrcN"
+    if version.release[:2] != RELEASE_SERIES:
+        return f"release version does not belong to {RELEASE_BRANCH}"
     return None
 
 
