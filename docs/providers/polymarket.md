@@ -28,13 +28,14 @@ df = provider.fetch_ohlcv(
 )
 
 print(df)
-# shape: (1, 7)
-# ┌─────────────────────┬──────────────────────────┬───────┬────────┬───────┬────────┬────────┐
-# │ timestamp           ┆ symbol                   ┆ open  ┆ high   ┆ low   ┆ close  ┆ volume │
-# │ datetime[μs]        ┆ str                      ┆ f64   ┆ f64    ┆ f64   ┆ f64    ┆ f64    │
-# ╞═════════════════════╪══════════════════════════╪═══════╪════════╪═══════╪════════╪════════╡
-# │ 2025-12-07 00:00:00 ┆ US-RECESSION-IN-2025:YES ┆ 0.015 ┆ 0.0155 ┆ 0.015 ┆ 0.0155 ┆ 61.0   │
-# └─────────────────────┴──────────────────────────┴───────┴────────┴───────┴────────┴────────┘
+# shape: (7, 7), first and last row
+# ┌─────────────────────────┬──────────────────────────┬───────┬───────┬────────┬────────┬────────┐
+# │ timestamp               ┆ symbol                   ┆ open  ┆ high  ┆ low    ┆ close  ┆ volume │
+# │ datetime[μs, UTC]       ┆ str                      ┆ f64   ┆ f64   ┆ f64    ┆ f64    ┆ f64    │
+# ╞═════════════════════════╪══════════════════════════╪═══════╪═══════╪════════╪════════╪════════╡
+# │ 2025-12-01 00:00:00 UTC ┆ US-RECESSION-IN-2025:YES ┆ 0.023 ┆ 0.023 ┆ 0.0185 ┆ 0.0185 ┆ 2.0    │
+# │ 2025-12-07 00:00:00 UTC ┆ US-RECESSION-IN-2025:YES ┆ 0.022 ┆ 0.022 ┆ 0.015  ┆ 0.015  ┆ 2.0    │
+# └─────────────────────────┴──────────────────────────┴───────┴───────┴────────┴────────┴────────┘
 
 provider.close()
 ```
@@ -45,7 +46,7 @@ Prices represent **implied probabilities** (0.00 to 1.00):
 - `0.65` = 65% implied probability of event occurring
 - YES + NO prices should sum to ~1.00 (minus spread)
 
-**Note**: Volume is a proxy based on number of price updates, not actual trading volume.
+**Note**: Volume counts the price samples in a bar. It is not traded volume.
 
 ## Symbol Formats
 

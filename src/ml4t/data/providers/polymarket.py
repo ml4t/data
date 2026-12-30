@@ -456,7 +456,7 @@ class PolymarketProvider(BaseProvider):
         one extra point of ``resolution_seconds`` 0. For a resolved market that point is the
         settlement price, and the server stamps it inside whatever window was requested, also
         one that ended months before the resolution. It is dropped, so that no past price is
-        the outcome; ``fetch_markets`` reports the settlement value and its time.
+        the outcome.
         """
         resource = f"price history for token {token_id}"
         params = {
