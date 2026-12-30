@@ -28,13 +28,14 @@ df = provider.fetch_ohlcv(
 )
 
 print(df)
-# shape: (1, 7)
-# ┌─────────────────────┬──────────────────────────┬───────┬────────┬───────┬────────┬────────┐
-# │ timestamp           ┆ symbol                   ┆ open  ┆ high   ┆ low   ┆ close  ┆ volume │
-# │ datetime[μs]        ┆ str                      ┆ f64   ┆ f64    ┆ f64   ┆ f64    ┆ f64    │
-# ╞═════════════════════╪══════════════════════════╪═══════╪════════╪═══════╪════════╪════════╡
-# │ 2025-12-07 00:00:00 ┆ US-RECESSION-IN-2025:YES ┆ 0.015 ┆ 0.0155 ┆ 0.015 ┆ 0.0155 ┆ 61.0   │
-# └─────────────────────┴──────────────────────────┴───────┴────────┴───────┴────────┴────────┘
+# shape: (7, 7), first and last row
+# ┌─────────────────────────┬──────────────────────────┬───────┬───────┬────────┬────────┬────────┐
+# │ timestamp               ┆ symbol                   ┆ open  ┆ high  ┆ low    ┆ close  ┆ volume │
+# │ datetime[μs, UTC]       ┆ str                      ┆ f64   ┆ f64   ┆ f64    ┆ f64    ┆ f64    │
+# ╞═════════════════════════╪══════════════════════════╪═══════╪═══════╪════════╪════════╪════════╡
+# │ 2025-12-01 00:00:00 UTC ┆ US-RECESSION-IN-2025:YES ┆ 0.023 ┆ 0.023 ┆ 0.0185 ┆ 0.0185 ┆ 2.0    │
+# │ 2025-12-07 00:00:00 UTC ┆ US-RECESSION-IN-2025:YES ┆ 0.022 ┆ 0.022 ┆ 0.015  ┆ 0.015  ┆ 2.0    │
+# └─────────────────────────┴──────────────────────────┴───────┴───────┴────────┴────────┴────────┘
 
 provider.close()
 ```
@@ -45,7 +46,7 @@ Prices represent **implied probabilities** (0.00 to 1.00):
 - `0.65` = 65% implied probability of event occurring
 - YES + NO prices should sum to ~1.00 (minus spread)
 
-**Note**: Volume is a proxy based on number of price updates, not actual trading volume.
+**Note**: Volume counts the price samples in a bar. It is not traded volume.
 
 ## Symbol Formats
 
@@ -75,7 +76,7 @@ df = provider.fetch_ohlcv(
     symbol="us-recession-in-2025",  # slug, condition_id, or token_id
     start="2025-01-01",
     end="2025-12-31",
-    frequency="daily",              # minute, hourly, daily, weekly
+    frequency="daily",              # minute, hourly, 6h, daily, weekly
     outcome="yes"                   # "yes" or "no"
 )
 ```
@@ -201,20 +202,44 @@ Closed markets carry final prices even while their UMA status is still `proposed
 end. Gamma timestamps that cannot be parsed (`umaEndDate` is `"NOW*()"` on some 2024 markets) are
 null. `iter_markets()` yields the raw Gamma dictionaries instead.
 
-## Price History of Resolved Markets
+## Price History
 
 `fetch_candles(token_id, start, end, fidelity_minutes=60)` returns `timestamp` (UTC), `token_id`
-and `price`, one row per CLOB price sample; these are samples, not OHLC bars. The CLOB's
-`GET /prices-history` answers `interval=max` with an empty history for resolved markets at any
-fidelity finer than one day, and rejects explicit `startTs`/`endTs` spans longer than 15 days with
-HTTP 400. The provider sends explicit bounds in windows of at most 15 days, which serves resolved
-markets down to one-minute fidelity. An unknown token returns an empty frame, not an error.
+and `price`, one row per price sample. A sample is the first price observed in its time bucket,
+stamped at the start of the bucket, so it is known only once the bucket has ended. Buckets that
+reach beyond `start` or `end` are left out. `fidelity_minutes` is 1, 2, 3, 4, 5, 10, 15, 20, 30,
+60, 90, 180, 360, 720 or 1440: for other steps the API returns a later price of the bucket as its
+first. A bucket without an observation has no row. Samples are not OHLC bars. `fetch_ohlcv()`
+builds its bars from the same samples, so its `volume` counts samples and is not traded volume.
+
+Both methods read the Data API's `GET /v2/prices-history`. Polymarket deletes fine samples after a
+while and keeps only coarse ones permanently:
+
+| Sampling step | Kept for (measured 2026-12-30) |
+|---------------|--------------------------------|
+| 1 minute | at least 7 days, gone after 10 |
+| 5 minutes | at least 60 days, gone after 70 |
+| 30 minutes, 1 hour | at least 85 days, gone after 95 |
+| 3 hours and more | permanently; 12 hours apart before 2026-07-06 |
+
+The API answers a request for deleted samples with HTTP 200 and an empty or shortened list. The
+provider compares the range with the permanent series and raises `DataNotAvailableError` when the
+token traded before the oldest sample of the requested step. An unknown token, or a range without
+trading, returns an empty frame.
+
+One gap cannot be detected, because the API reports neither the first trade nor its retention. If
+samples expired within the first three hours after a listing or a pause in trading, and the oldest
+remaining price equals the first one, up to three hours at the start of the range are missing
+without an error.
+
+For resolved markets the API ends every window with the settlement price, including windows that
+end before the resolution. The provider removes this point; `fetch_markets()` returns the result.
 
 ```python
 market = resolved.row(0, named=True)
 end = market["settlement_ts"]
 prices = provider.fetch_candles(
-    market["yes_token_id"], end.timestamp() - 30 * 86_400, end, fidelity_minutes=1
+    market["yes_token_id"], end.timestamp() - 30 * 86_400, end, fidelity_minutes=720
 )
 ```
 
@@ -229,8 +254,8 @@ these inclusive Unix-second bounds locally; older requested history is not guara
 `max_pages` limits requests for sampling and does not guarantee full coverage.
 
 `iter_trades()` yields raw snake_case v2 dictionaries. `fetch_trades()` preserves the normalized
-columns below and the existing trade identifiers. The CLOB price-history and Gamma market APIs
-remain separate from this [Data API migration](https://docs.polymarket.com/migrate/data-api-v1-to-v2).
+columns below and the existing trade identifiers. See Polymarket's
+[Data API migration](https://docs.polymarket.com/migrate/data-api-v1-to-v2) guide.
 
 | Column | Meaning |
 |--------|---------|
@@ -245,21 +270,25 @@ remain separate from this [Data API migration](https://docs.polymarket.com/migra
 
 ## Supported Frequencies
 
-| Frequency | API Interval | Notes |
-|-----------|--------------|-------|
-| `minute` / `1m` | 1m | High resolution |
-| `hourly` / `1h` | 1h | Standard |
-| `6h` | 6h | Medium resolution |
-| `daily` / `1d` | 1d | Recommended |
-| `weekly` / `1w` | 1w | Low resolution |
+| Frequency | Samples per bar | Available for |
+|-----------|-----------------|---------------|
+| `minute` / `1m` | 1 (1-minute samples) | The last 7 days |
+| `hourly` / `1h` | 1 (1-hour samples) | The last 85 days |
+| `6h` | 2 (3-hour samples) | From 2026-07-06 |
+| `daily` / `1d` | 8 (3-hour samples); 2 before 2026-07-06, at 00:00 and 12:00 UTC | All history |
+| `weekly` / `1w` | 56 (3-hour samples); 14 before 2026-07-06 | All history |
+
+The high and low of a bar are the highest and lowest sample, and its close is the last sample: for
+a full day the price at 21:00 UTC, or at 12:00 UTC before 2026-07-06. A range that starts earlier
+than the table allows raises `DataNotAvailableError` if the market traded then.
 
 ## API Limitations
 
 ### Date Range Limits
 
-The CLOB rejects price-history spans longer than 15 days. `fetch_ohlcv()` requests 14-day chunks
-and `fetch_candles()` 15-day windows, so any range works; long ranges at fine frequencies take
-one request per chunk.
+The API rejects explicit price-history windows longer than 15 days with HTTP 400. For minute and
+hourly samples the provider sends one request per 15 days. Coarser samples of a token's whole
+history take one request, plus one for the newest hours, which the permanent series receives late.
 
 ### Closed Markets
 
@@ -309,7 +338,7 @@ print(combined.group_by("symbol").agg(pl.col("close").last()))
 
 ## API Documentation Links
 
-- **CLOB Timeseries**: https://docs.polymarket.com/api-reference/markets/get-a-tokens-price-history
+- **Price History**: https://docs.polymarket.com/api-reference/markets/get-a-tokens-price-history
 - **Gamma Markets API**: https://docs.polymarket.com/developers/gamma-markets-api/get-markets
 - **Data API Trades**: https://docs.polymarket.com/api-reference/core/get-trades-for-a-user-or-markets
 - **py-clob-client**: https://github.com/Polymarket/py-clob-client
@@ -349,6 +378,12 @@ provider.close()  # Close when done
 
 See [Prediction-Market Data Sources](prediction_markets.md) for source and market-mechanism
 comparisons.
+
+### 2026-12-30
+- Moved price history to `GET /v2/prices-history`; Polymarket retired the CLOB endpoint (HTTP 410)
+- Six-hour, daily and weekly bars are built from three-hour samples (twelve-hour before 2026-07-06)
+- `fetch_ohlcv()` and `fetch_candles()` raise when the requested resolution has been deleted for the
+  start of the range
 
 ### 2026-10-08
 - Added `fetch_markets()`, `iter_markets()` and `iter_market_frames()` for resolved markets with normalized outcomes

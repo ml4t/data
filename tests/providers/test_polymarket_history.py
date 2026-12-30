@@ -1,13 +1,14 @@
 """Offline tests for Polymarket resolved-market listing, price history and trades.
 
-The fixtures under ``fixtures/polymarket/`` are responses recorded on 2026-10-08 from the
-Gamma keyset listing, the CLOB price history and the data-API trades endpoint, with long text
-fields trimmed. The fake servers below implement the behaviour verified against the live
-endpoints that day: ``/markets/keyset`` pages by ``after_cursor`` (any other name returns page 1
-again), ``/prices-history`` rejects spans over 15 days with HTTP 400 and returns an empty
-history for ``interval`` ranges of resolved markets, and ``/trades`` returns trades newest first
-with inclusive ``start``/``end`` bounds. Trade fixtures are translated to the v2 field casing;
-``test_polymarket_v2.py`` additionally exercises captured live v2 envelopes and cursors.
+The fixtures under ``fixtures/polymarket/`` are responses recorded from the Gamma keyset listing
+and the data-API trades endpoint on 2026-10-08, and from the data-API v2 price history on
+2026-12-30, with long text fields of the listing trimmed. The fake servers below implement the
+behaviour verified against the live endpoints on those days: ``/markets/keyset`` pages by
+``after_cursor`` (any other name returns page 1 again), and ``/trades`` returns trades newest
+first with inclusive ``start``/``end`` bounds. Price-history requests are answered from the
+recordings only, and the CLOB endpoint they replace answers its recorded HTTP 410. Trade fixtures
+are translated to the v2 field casing; ``test_polymarket_v2.py`` additionally exercises captured
+live v2 envelopes and cursors.
 """
 
 from __future__ import annotations
@@ -17,13 +18,15 @@ import json
 import time
 from datetime import UTC, datetime
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import httpx
 import polars as pl
 import pytest
 
-from ml4t.data.core.exceptions import DataValidationError, NetworkError
+from ml4t.data.core.exceptions import DataNotAvailableError, DataValidationError, NetworkError
+from ml4t.data.providers import polymarket
 from ml4t.data.providers.polymarket import (
     CANDLE_SCHEMA,
     MARKET_SCHEMA,
@@ -45,10 +48,20 @@ TRADES = [
     {_V2_FIELDS.get(key, key): value for key, value in trade.items()}
     for trade in json.loads((FIXTURES / "data_api_trades.json").read_text())["trades"]
 ]
-PRICES = json.loads((FIXTURES / "clob_prices_history.json").read_text())
+PRICES = json.loads((FIXTURES / "data_api_v2_prices_history.json").read_text())
 CURSOR = KEYSET[0]["next_cursor"]
 CONDITION_ID = "0x8ee2f1640386310eb5e7ffa596ba9335f2d324e303d21b0dfea6998874445791"
-TOKEN_ID = json.loads(KEYSET[1]["markets"][0]["clobTokenIds"])[0]  # YES token of 516719
+# Traded 2026-05-06 to 2026-06-04 and resolved No: every stored sample is twelve hours apart.
+ARCHIVED_TOKEN = PRICES["tokens"]["microstrategy-sells-any-bitcoin-by-may-31-2026"]
+# Traded 2026-11-28 to 2026-12-06 and resolved to this token. When recorded, its hourly samples
+# were still held and its one-minute samples had expired.
+RECENT_TOKEN = PRICES["tokens"]["nba-bos-det-2026-12-05"]
+# Traded until minutes before it was recorded, eight hours after the newest sample of its
+# three-hour series.
+LIVE_TOKEN = PRICES["tokens"]["bitcoin-above-50k-on-december-30-2026"]
+UNKNOWN_TOKEN = "1" * 20
+DAY = 86_400
+DEC_4 = 1796342400  # 2026-12-04T00:00Z
 
 
 class CallLimitExceeded(AssertionError):
@@ -210,80 +223,290 @@ class TestMarketListing:
         assert markets.schema == pl.Schema(MARKET_SCHEMA)
 
 
-def _prices_server(history: list[dict[str, Any]], max_window: int = 15 * 86_400):
-    """Serve the recorded history filtered to the window, enforcing the 15-day span limit."""
+def _recorded_prices(request: httpx.Request) -> httpx.Response:
+    """Replay the recorded response of exactly this request, and the CLOB's HTTP 410."""
+    if request.url.host == "clob.polymarket.com":
+        retired = PRICES["clob_retired"]
+        return httpx.Response(retired["status"], json=retired["response"])
+    assert (request.url.host, request.url.path) == ("data-api.polymarket.com", "/v2/prices-history")
+    params = dict(request.url.params)
+    for recording in PRICES["responses"]:
+        if recording["params"] == params:
+            return httpx.Response(recording["status"], json=recording["response"])
+    raise AssertionError(f"no recording of {params}")
+
+
+def _recorded_points(token_id: str, **params: str) -> list[dict[str, Any]]:
+    for recording in PRICES["responses"]:
+        if recording["params"] == {"token_id": token_id, "limit": "10000", **params}:
+            return recording["response"]["data"]
+    raise AssertionError(f"no recording of {params}")
+
+
+def _price_at(seconds: int) -> float:
+    return seconds % 7919 / 7919
+
+
+def _continuous_prices(origin: int):
+    """Serve a market traded every second from ``origin`` on and resolved at 1.0 later.
+
+    Follows the live server: a bucket cut by the window's start is priced from the remainder,
+    one cut by its end is replaced by the settlement point, and longer windows are refused.
+    """
 
     def handler(request: httpx.Request) -> httpx.Response:
         params = request.url.params
-        if "interval" in params:
-            return httpx.Response(200, json={"history": []})  # resolved market, interval range
-        start, end = int(params["startTs"]), int(params["endTs"])
-        if end - start > max_window:
-            return httpx.Response(400, json=PRICES["too_long_window_response"])
-        points = [point for point in history if start <= point["t"] <= end]
-        return httpx.Response(200, json={"history": points})
+        bucket = int(params["bucket_seconds"])
+        if params.get("interval") == "max":
+            start, end = origin, origin + 60 * DAY
+        else:
+            start, end = max(int(params["start"]), origin), int(params["end"])
+            if end - int(params["start"]) > 15 * DAY:
+                return httpx.Response(400, json={"error": "must span at most 15 days"})
+        last = end - end % bucket
+        data = [
+            {"timestamp": t, "price": _price_at(max(t, start)), "resolution_seconds": bucket}
+            for t in range(start - start % bucket, last, bucket)
+        ]
+        if data:
+            data.append({"timestamp": last, "price": 1.0, "resolution_seconds": 0})
+        return httpx.Response(
+            200, json={"data": data, "pagination": {"has_more": False, "next_cursor": None}}
+        )
 
     return handler
 
 
+@pytest.fixture
+def recording_time(monkeypatch):
+    """Set the provider's clock to the moment the live market was recorded."""
+    monkeypatch.setattr(
+        polymarket, "time", SimpleNamespace(time=lambda: PRICES["live_recorded_at"])
+    )
+
+
+@pytest.mark.usefixtures("recording_time")
 class TestCandles:
-    def test_long_ranges_are_split_into_15_day_windows(self, provider, use_transport):
-        """Prevents: one request over 15 days (HTTP 400) or interval=max (empty when resolved)."""
-        history = PRICES["response"]["history"]
-        requests = use_transport(provider, _prices_server(history))
-        start, end = history[0]["t"] - 20 * 86_400, history[-1]["t"] + 20 * 86_400
+    @pytest.mark.parametrize("offset", [0, 1234])
+    def test_long_ranges_are_split_into_15_day_windows(self, provider, use_transport, offset):
+        """Prevents: one request over 15 days (HTTP 400), or a sample lost or changed between
+        windows, which happens when a window begins or ends inside an hour."""
+        requests = use_transport(provider, _continuous_prices(DEC_4 - 90 * DAY))
+        start = DEC_4 - 90 * DAY + offset
+        end = start + 41 * DAY
 
-        candles = provider.fetch_candles(TOKEN_ID, start, end, fidelity_minutes=60)
+        candles = provider.fetch_candles(RECENT_TOKEN, start, end, fidelity_minutes=60)
 
-        assert candles.height == len(history)
-        windows = [(int(r.url.params["startTs"]), int(r.url.params["endTs"])) for r in requests]
-        assert len(windows) == 3  # 41 days
-        assert windows[0][0] == start and windows[-1][1] == end
-        assert all(b - a <= 15 * 86_400 for a, b in windows)
-        assert all(nxt[0] == prev[1] + 1 for prev, nxt in zip(windows, windows[1:]))
-        assert all(r.url.params["fidelity"] == "60" for r in requests)
-        assert all("interval" not in r.url.params for r in requests)
+        hours = [t for t in range(DEC_4 - 90 * DAY, end + 1 - 3599, 3600) if t >= start]
+        assert candles["timestamp"].dt.epoch("s").to_list() == hours
+        assert candles["price"].to_list() == [_price_at(t) for t in hours]
+        windows = [r for r in requests if "interval" not in r.url.params][1:]
+        assert len(windows) == 3
 
-    def test_recorded_history_parses_to_sorted_utc_prices(self, provider, use_transport):
+    def test_recorded_samples_parse_to_sorted_utc_prices(self, provider, use_transport):
         """Prevents: seconds read as milliseconds, naive timestamps or points outside the range."""
-        history = PRICES["response"]["history"]
-        use_transport(provider, _prices_server(history))
-        start, end = history[2]["t"], history[5]["t"]
+        use_transport(provider, _recorded_prices)
 
-        candles = provider.fetch_candles(TOKEN_ID, start, end)
+        candles = provider.fetch_candles(RECENT_TOKEN, DEC_4, DEC_4 + DAY - 1)
 
+        recorded = _recorded_points(
+            RECENT_TOKEN, start=str(DEC_4), end=str(DEC_4 + DAY), bucket_seconds="3600"
+        )[:24]
         assert candles.schema == pl.Schema(CANDLE_SCHEMA)
         assert candles["timestamp"].to_list() == [
-            datetime.fromtimestamp(point["t"], UTC) for point in history[2:6]
+            datetime.fromtimestamp(point["timestamp"], UTC) for point in recorded
         ]
-        assert candles["price"].to_list() == [point["p"] for point in history[2:6]]
-        assert set(candles["token_id"].to_list()) == {TOKEN_ID}
+        assert candles["price"].to_list() == [point["price"] for point in recorded]
+        assert set(candles["token_id"].to_list()) == {RECENT_TOKEN}
+
+    def test_settlement_price_is_not_a_sample(self, provider, use_transport):
+        """Prevents: the outcome entering past prices.
+
+        The range ends on 2026-12-04 at 16:20, two days before the market resolved, and the
+        server still closes the window with the settlement price 1.0.
+        """
+        window = _recorded_points(
+            RECENT_TOKEN, start=str(DEC_4), end=str(DEC_4 + 16 * 3600), bucket_seconds="3600"
+        )
+        assert (window[-1]["price"], window[-1]["resolution_seconds"]) == (1.0, 0)
+        use_transport(provider, _recorded_prices)
+
+        candles = provider.fetch_candles(RECENT_TOKEN, DEC_4, DEC_4 + 16 * 3600 + 1200)
+
+        assert candles["price"].to_list() == [point["price"] for point in window[:-1]]
+
+    @pytest.mark.parametrize(("fidelity", "hours"), [(60, 16), (180, 15), (720, 12)])
+    def test_no_price_from_after_the_end(self, provider, use_transport, fidelity, hours):
+        """Prevents: look-ahead through the bucket that ``end`` cuts, whose first price may
+        have been observed after ``end``."""
+        use_transport(provider, _recorded_prices)
+
+        candles = provider.fetch_candles(
+            RECENT_TOKEN, DEC_4, DEC_4 + 16 * 3600 + 1200, fidelity_minutes=fidelity
+        )
+
+        ends = candles["timestamp"].dt.epoch("s") + fidelity * 60
+        assert ends.max() == DEC_4 + hours * 3600
+
+    @pytest.mark.parametrize(
+        ("start", "end"), [(0, DAY - 1), (1, 3 * 3600 - 1)], ids=["day", "inside three hours"]
+    )
+    def test_expired_resolution_raises(self, provider, use_transport, start, end):
+        """Prevents: an empty or shortened frame where the one-minute samples have expired."""
+        use_transport(provider, _recorded_prices)
+
+        with pytest.raises(DataNotAvailableError, match="no longer holds at this resolution"):
+            provider.fetch_candles(RECENT_TOKEN, DEC_4 + start, DEC_4 + end, fidelity_minutes=1)
+
+    @pytest.mark.parametrize("listed", [DEC_4 - 90 * DAY, DEC_4 - 40 * DAY])
+    def test_expiry_inside_the_first_three_hours_raises(self, provider, use_transport, listed):
+        """Prevents: a range that lost its first hours, because later samples of the same
+        three-hour bucket still exist. The token has older history, or starts there."""
+        permanent = _continuous_prices(listed)
+        recent = _continuous_prices(DEC_4 - 40 * DAY + 2 * 3600)
+        use_transport(
+            provider,
+            lambda request: (permanent if "interval" in request.url.params else recent)(request),
+        )
+
+        with pytest.raises(DataNotAvailableError, match="no longer holds at this resolution"):
+            provider.fetch_candles(RECENT_TOKEN, DEC_4 - 40 * DAY, DEC_4 - 30 * DAY)
+
+    @pytest.mark.parametrize(("offset", "complete"), [(-60, False), (0, True), (60, True)])
+    @pytest.mark.parametrize("cutoff", [3 * 3600, 3600 + 60 * 7], ids=["at", "inside"])
+    def test_expiry_is_judged_at_the_first_returned_bucket(
+        self, provider, use_transport, cutoff, offset, complete
+    ):
+        """Prevents: an error for a complete range that starts at the oldest surviving sample or
+        after it, and a shortened range that starts one minute before it. The oldest sample
+        lies at the start of a stored three-hour sample or inside its hours."""
+        oldest = DEC_4 - 8 * DAY + cutoff
+        permanent = _continuous_prices(DEC_4 - 60 * DAY)
+        recent = _continuous_prices(oldest)
+        use_transport(
+            provider,
+            lambda request: (permanent if "interval" in request.url.params else recent)(request),
+        )
+        start = oldest + offset
+
+        if complete:
+            candles = provider.fetch_candles(RECENT_TOKEN, start, start + 1199, 1)
+            assert candles["timestamp"].dt.epoch("s").to_list() == [
+                start + 60 * minute for minute in range(20)
+            ]
+        else:
+            with pytest.raises(DataNotAvailableError, match="no longer holds"):
+                provider.fetch_candles(RECENT_TOKEN, start, start + 1199, 1)
+
+    def test_expiry_is_judged_after_the_start_is_aligned(self, provider, use_transport):
+        """Prevents: an error for a start at 02:30 when the first hourly bucket, 03:00, is the
+        oldest surviving sample and the first of the next stored three-hour sample."""
+        oldest = DEC_4 + 3 * 3600
+        permanent = _continuous_prices(DEC_4 - 40 * DAY)
+        recent = _continuous_prices(oldest)
+        use_transport(
+            provider,
+            lambda request: (permanent if "interval" in request.url.params else recent)(request),
+        )
+
+        candles = provider.fetch_candles(RECENT_TOKEN, oldest - 1800, oldest + 7199, 60)
+
+        assert candles["timestamp"].dt.epoch("s").to_list() == [oldest, oldest + 3600]
+
+    @pytest.mark.parametrize("day", ["2026-12-03", "2026-12-05"], ids=["expired", "retained"])
+    def test_range_without_a_complete_bucket_is_empty(self, provider, use_transport, day):
+        """Prevents: an ordered range inside one second refused as reversed or as expired, and a
+        reversed one accepted, because both bounds were rounded before they were compared."""
+        permanent = _continuous_prices(DEC_4 - 40 * DAY)
+        recent = _continuous_prices(DEC_4)
+        use_transport(
+            provider,
+            lambda request: (permanent if "interval" in request.url.params else recent)(request),
+        )
+        early, late = f"{day}T00:00:00.250Z", f"{day}T00:00:00.750Z"
+
+        candles = provider.fetch_candles(RECENT_TOKEN, early, late, fidelity_minutes=1)
+
+        assert candles.is_empty()
+        assert candles.schema == pl.Schema(CANDLE_SCHEMA)
+        with pytest.raises(DataValidationError, match="end >= start"):
+            provider.fetch_candles(RECENT_TOKEN, late, early, fidelity_minutes=1)
+
+    def test_no_price_from_before_a_fractional_start(self, provider, use_transport):
+        """Prevents: a bucket that began half a second before ``start``."""
+        use_transport(provider, _continuous_prices(DEC_4 - DAY))
+
+        candles = provider.fetch_candles(
+            RECENT_TOKEN, "2026-12-04T12:00:00.500Z", "2026-12-04T15:59:59Z"
+        )
+
+        assert candles["timestamp"][0] == datetime(2026, 12, 4, 13, tzinfo=UTC)
+
+    def test_partly_expired_range_raises(self, provider, use_transport):
+        """Prevents: a panel that starts weeks after the requested start without an error."""
+        permanent = _continuous_prices(DEC_4 - 90 * DAY)
+        recent = _continuous_prices(DEC_4 - 30 * DAY)
+        use_transport(
+            provider,
+            lambda request: (permanent if "interval" in request.url.params else recent)(request),
+        )
+
+        with pytest.raises(DataNotAvailableError, match="from 2026-09-05T00:00:00Z that"):
+            provider.fetch_candles(RECENT_TOKEN, DEC_4 - 90 * DAY, DEC_4 - 40 * DAY)
+        kept = provider.fetch_candles(RECENT_TOKEN, DEC_4 - 29 * DAY, DEC_4 - 28 * DAY)
+        assert kept.height == 24
+
+    def test_archive_spacing_wider_than_step_raises(self, provider, use_transport):
+        """Prevents: twelve-hourly samples returned as if they were the three-hourly history."""
+        use_transport(provider, _recorded_prices)
+
+        with pytest.raises(DataNotAvailableError, match="10800-second"):
+            provider.fetch_candles(ARCHIVED_TOKEN, "2026-05-06", "2026-06-04", 180)
+        with pytest.raises(DataNotAvailableError, match="no longer holds"):
+            provider.fetch_candles(ARCHIVED_TOKEN, "2026-05-10T01:00", "2026-05-10T11:00", 60)
+
+    @pytest.mark.parametrize("fidelity", [0, 45, 240, 1441])
+    def test_steps_that_do_not_fit_the_samples_are_rejected(
+        self, provider, use_transport, fidelity
+    ):
+        """Prevents: buckets whose price is not the first one observed in them, such as 21:00
+        for a four-hour bucket that starts at 20:00."""
+        requests = use_transport(provider, _recorded_prices)
+
+        with pytest.raises(DataValidationError, match="must be one of"):
+            provider.fetch_candles(RECENT_TOKEN, DEC_4, DEC_4 + DAY, fidelity_minutes=fidelity)
+        assert requests == []
 
     def test_window_too_long_surfaces_as_error(self, provider, use_transport, monkeypatch):
         """Prevents: a widened window constant silently passing; the server's 400 must surface."""
-        use_transport(provider, _prices_server(PRICES["response"]["history"]))
-        monkeypatch.setattr(provider, "PRICE_HISTORY_MAX_WINDOW_SECONDS", 16 * 86_400)
+        use_transport(provider, _continuous_prices(DEC_4))
+        monkeypatch.setattr(provider, "PRICE_HISTORY_MAX_WINDOW_SECONDS", 16 * DAY)
 
-        with pytest.raises(NetworkError, match="interval is too long"):
-            provider.fetch_candles(TOKEN_ID, 0, 30 * 86_400)
+        with pytest.raises(NetworkError, match="at most 15 days"):
+            provider.fetch_candles(RECENT_TOKEN, DEC_4, DEC_4 + 30 * DAY)
 
-    def test_no_history_returns_typed_empty_frame(self, provider, use_transport):
-        """Prevents: an untyped frame for unknown tokens (the CLOB answers 200 and [])."""
-        use_transport(provider, _prices_server([]))
+    def test_unknown_token_returns_typed_empty_frame(self, provider, use_transport):
+        """Prevents: an untyped frame for unknown tokens (the API answers 200 and [])."""
+        use_transport(provider, _recorded_prices)
 
-        candles = provider.fetch_candles(TOKEN_ID, "2025-06-01", "2025-06-02")
+        candles = provider.fetch_candles(UNKNOWN_TOKEN, "2026-06-01", "2026-06-02", 180)
 
         assert candles.is_empty()
         assert candles.schema == pl.Schema(CANDLE_SCHEMA)
 
     def test_malformed_point_raises(self, provider, use_transport):
         """Prevents: a point without a price being stored as a valid sample."""
-        use_transport(provider, lambda _: httpx.Response(200, json={"history": [{"t": 1}]}))
+        page = {
+            "data": [{"timestamp": 1, "resolution_seconds": 60}],
+            "pagination": {"has_more": False, "next_cursor": None},
+        }
+        use_transport(provider, lambda _: httpx.Response(200, json=page))
 
         with pytest.raises(DataValidationError, match="Malformed price point"):
-            provider.fetch_candles(TOKEN_ID, 0, 10)
+            provider.fetch_candles(RECENT_TOKEN, 0, DAY)
 
 
+@pytest.mark.usefixtures("recording_time")
 class TestFetchOhlcvPastRanges:
     @pytest.fixture
     def new_york_time(self, monkeypatch):
@@ -296,25 +519,93 @@ class TestFetchOhlcvPastRanges:
         monkeypatch.undo()
         time.tzset()
 
-    def test_past_range_is_requested_by_bounds_and_fidelity(self, provider, use_transport):
-        """Prevents: sending interval with startTs/endTs, which returns no history for the past."""
-        requests = use_transport(provider, _prices_server(PRICES["response"]["history"]))
+    def test_daily_bars_of_an_archived_market(self, provider, use_transport):
+        """Prevents: requests to the retired CLOB endpoint, whose recorded answer is HTTP 410."""
+        requests = use_transport(provider, _recorded_prices)
 
-        bars = provider.fetch_ohlcv(TOKEN_ID, "2025-06-01", "2025-06-01", frequency="hourly")
+        bars = provider.fetch_ohlcv(ARCHIVED_TOKEN, "2026-01-01", "2026-06-30")
 
-        assert bars.height == 24
-        assert all("interval" not in request.url.params for request in requests)
-        assert {request.url.params["fidelity"] for request in requests} == {"60"}
+        samples = _recorded_points(ARCHIVED_TOKEN, interval="max", bucket_seconds="10800")[:-1]
+        assert bars["volume"].sum() == len(samples) == 57
+        assert bars.height == 30  # 2026-05-06, first sampled at 12:00, to 2026-06-04
+        assert bars["timestamp"][0] == datetime(2026, 5, 6, tzinfo=UTC)
+        assert bars["close"][-1] == samples[-1]["price"] > 0  # not the settlement price 0
+        assert len(requests) == 1
+
+    def test_daily_bars_of_a_recent_market(self, provider, use_transport):
+        """Prevents: a daily bar opened, closed or bounded by another day's samples."""
+        use_transport(provider, _recorded_prices)
+
+        bars = provider.fetch_ohlcv(RECENT_TOKEN, "2026-12-04", "2026-12-04")
+
+        prices = [
+            point["price"]
+            for point in _recorded_points(RECENT_TOKEN, interval="max", bucket_seconds="10800")
+            if DEC_4 <= point["timestamp"] < DEC_4 + DAY
+        ]
+        assert len(prices) == 8
+        assert bars.select("open", "high", "low", "close", "volume").rows() == [
+            (prices[0], max(prices), min(prices), prices[-1], 8.0)
+        ]
+
+    def test_newest_bar_is_not_cut_at_the_delayed_series(self, provider, use_transport):
+        """Prevents: the newest samples missing until the server's three-hour series catches up.
+
+        That series ended at 09:00 when the market was recorded at 17:18.
+        """
+        requests = use_transport(provider, _recorded_prices)
+
+        bars = provider.fetch_ohlcv(LIVE_TOKEN, "2026-12-30", "2026-12-31")
+
+        # Stored samples until 09:00, then the first five-minute ones after 12:00 and 15:00.
+        assert bars.select("close", "volume").rows() == [(0.0595, 6.0)]
+        assert len(requests) == 2
+
+    def test_pages_are_followed_to_the_end(self, provider, use_transport, monkeypatch):
+        """Prevents: long histories cut at the page size without an error."""
+        monkeypatch.setattr(provider, "PRICE_HISTORY_PAGE_SIZE", 25)
+        points = _recorded_points(ARCHIVED_TOKEN, interval="max", bucket_seconds="10800")
+
+        def paged(request: httpx.Request) -> httpx.Response:
+            first = int(request.url.params.get("cursor", 0))
+            last = first + int(request.url.params["limit"])
+            more = last < len(points)
+            pagination = {"has_more": more, "next_cursor": str(last) if more else None}
+            return httpx.Response(200, json={"data": points[first:last], "pagination": pagination})
+
+        requests = use_transport(provider, paged)
+
+        bars = provider.fetch_ohlcv(ARCHIVED_TOKEN, "2026-01-01", "2026-06-30")
+
+        assert len(requests) == 3
+        assert bars["volume"].sum() == 57
+
+    def test_six_hour_bars_need_samples_within_six_hours(self, provider, use_transport):
+        """Prevents: a six-hour panel with every other bar missing before 2026-07-06."""
+        use_transport(provider, _recorded_prices)
+
+        with pytest.raises(DataNotAvailableError, match="request daily bars or a later start"):
+            provider.fetch_ohlcv(ARCHIVED_TOKEN, "2026-05-01", "2026-06-30", frequency="6h")
+        bars = provider.fetch_ohlcv(RECENT_TOKEN, "2026-12-04", "2026-12-04", frequency="6h")
+        assert bars["volume"].to_list() == [2.0] * 4
+
+    def test_both_outcomes_report_the_expired_resolution(self, provider, use_transport):
+        """Prevents: the reason being replaced by a generic "no data for either outcome"."""
+        use_transport(provider, _recorded_prices)
+        provider._market_cache["slug:nba-bos-det"] = {"clobTokenIds": [RECENT_TOKEN, RECENT_TOKEN]}
+
+        with pytest.raises(DataNotAvailableError, match="no longer holds at this resolution"):
+            provider.fetch_both_outcomes("nba-bos-det", "2026-12-04", "2026-12-04", "minute")
 
     @pytest.mark.usefixtures("new_york_time")
     def test_dates_are_utc_days_whatever_the_local_zone(self, provider, use_transport):
         """Prevents: YYYY-MM-DD bounds read in the machine's local zone, shifting the window."""
-        requests = use_transport(provider, _prices_server(PRICES["response"]["history"]))
+        requests = use_transport(provider, _recorded_prices)
 
-        bars = provider.fetch_ohlcv(TOKEN_ID, "2025-06-01", "2025-06-01", frequency="hourly")
+        bars = provider.fetch_ohlcv(RECENT_TOKEN, "2026-12-04", "2026-12-04", frequency="hourly")
 
         assert bars.height == 24
-        assert int(requests[0].url.params["startTs"]) == 1748736000  # 2025-06-01T00:00Z
+        assert int(requests[-1].url.params["start"]) == DEC_4
 
 
 def _trades_server(trades: list[dict[str, Any]], ignore_cursor: bool = False):

@@ -3,7 +3,7 @@
 These tests verify the Polymarket provider logic without making real API calls.
 """
 
-from datetime import datetime
+from datetime import UTC, datetime
 from unittest.mock import MagicMock, patch
 
 import polars as pl
@@ -248,12 +248,13 @@ class TestOHLCAggregation:
         provider.close()
 
     def test_aggregate_single_price_point(self, provider):
-        """Test aggregation with single price point."""
-        price_data = [{"t": 1704067200, "p": 0.45}]
+        """A lone sample after midnight still makes a bar stamped at midnight."""
+        price_data = [{"t": 1704067200 + 43200, "p": 0.45}]
 
         df = provider._aggregate_to_ohlc(price_data, "TEST", "daily")
 
         assert len(df) == 1
+        assert df["timestamp"][0] == datetime(2024, 1, 1, tzinfo=UTC)
         assert df["open"][0] == 0.45
         assert df["high"][0] == 0.45
         assert df["low"][0] == 0.45
@@ -320,12 +321,12 @@ class TestFetchOHLCV:
         yield provider
         provider.close()
 
-    @patch.object(PolymarketProvider, "_fetch_price_history")
+    @patch.object(PolymarketProvider, "_fetch_price_points")
     def test_fetch_ohlcv_with_token_id(self, mock_fetch, provider):
         """Test fetching with direct token ID."""
         mock_fetch.return_value = [
-            {"t": 1704067200, "p": 0.45},
-            {"t": 1704153600, "p": 0.48},
+            (1704067200, 0.45),
+            (1704153600, 0.48),
         ]
 
         df = provider.fetch_ohlcv(
@@ -338,13 +339,11 @@ class TestFetchOHLCV:
         mock_fetch.assert_called_once()
 
     @patch.object(PolymarketProvider, "resolve_symbol")
-    @patch.object(PolymarketProvider, "_fetch_price_history")
+    @patch.object(PolymarketProvider, "_fetch_price_points")
     def test_fetch_ohlcv_with_slug(self, mock_fetch, mock_resolve, provider):
         """Test fetching with slug resolves to token ID."""
         mock_resolve.return_value = "resolved_token_123456"
-        mock_fetch.return_value = [
-            {"t": 1704067200, "p": 0.45},
-        ]
+        mock_fetch.return_value = [(1704067200, 0.45)]
 
         df = provider.fetch_ohlcv(
             "test-market-slug", "2024-01-01", "2024-01-02", frequency="daily", outcome="yes"
@@ -353,7 +352,7 @@ class TestFetchOHLCV:
         mock_resolve.assert_called_once_with("test-market-slug", "yes")
         assert not df.is_empty()
 
-    @patch.object(PolymarketProvider, "_fetch_price_history")
+    @patch.object(PolymarketProvider, "_fetch_price_points")
     def test_fetch_ohlcv_invalid_frequency(self, mock_fetch, provider):
         """Test that invalid frequency raises error."""
         with pytest.raises(DataValidationError) as exc_info:
@@ -363,7 +362,7 @@ class TestFetchOHLCV:
 
         assert "Unsupported frequency" in str(exc_info.value)
 
-    @patch.object(PolymarketProvider, "_fetch_price_history")
+    @patch.object(PolymarketProvider, "_fetch_price_points")
     def test_fetch_ohlcv_empty_response(self, mock_fetch, provider):
         """Test handling empty API response."""
         mock_fetch.return_value = []
@@ -373,49 +372,6 @@ class TestFetchOHLCV:
         )
 
         assert df.is_empty()
-
-    @patch.object(PolymarketProvider, "_fetch_price_history_chunk")
-    def test_fetch_price_history_chunks_long_ranges(self, mock_fetch_chunk, provider):
-        """Test long price-history requests are split into smaller CLOB calls."""
-        mock_fetch_chunk.side_effect = [
-            [{"t": 1704067200, "p": 0.45}, {"t": 1704153600, "p": 0.48}],
-            [{"t": 1704153600, "p": 0.48}, {"t": 1704240000, "p": 0.5}],
-        ]
-
-        history = provider._fetch_price_history(
-            "12345678901234567890",
-            "2024-01-01",
-            "2024-01-20",
-            "1d",
-        )
-
-        assert mock_fetch_chunk.call_count == 2
-        assert [point["t"] for point in history] == [1704067200, 1704153600, 1704240000]
-
-    @patch.object(PolymarketProvider, "_fetch_price_history_chunk")
-    def test_fetch_price_history_normalizes_numeric_timestamps(self, mock_fetch_chunk, provider):
-        """Retain numeric JSON timestamps and report malformed entries."""
-        mock_fetch_chunk.return_value = [
-            {"t": 1704067200.0, "p": 0.45},
-            {"t": True, "p": 0.50},
-            {"t": "1704153600", "p": 0.48},
-            {"t": float("nan"), "p": 0.49},
-        ]
-
-        with patch.object(provider.logger, "warning") as mock_warning:
-            history = provider._fetch_price_history(
-                "12345678901234567890",
-                "2024-01-01",
-                "2024-01-01",
-                "1d",
-            )
-
-        assert history == [{"t": 1704067200, "p": 0.45}]
-        mock_warning.assert_called_once_with(
-            "Dropped Polymarket price history entries with invalid timestamps",
-            dropped=3,
-            total=4,
-        )
 
 
 class TestFetchBothOutcomes:
