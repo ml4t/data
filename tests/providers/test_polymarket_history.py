@@ -221,6 +221,26 @@ class TestFetchOhlcvPastRanges:
         assert bars.height == 24
         assert int(requests[-1].url.params["start"]) == DEC_4
 
+    @pytest.mark.parametrize(("hours", "complete"), [(-1, True), (0, True), (1, False)])
+    def test_expiry_is_judged_at_the_first_returned_bucket(
+        self, provider, use_transport, hours, complete
+    ):
+        """Prevents: an error for a complete panel whose first bucket is the oldest surviving
+        sample, and a shortened panel when that sample is one hour later."""
+        permanent = _continuous_prices(DEC_4 - 40 * DAY)
+        recent = _continuous_prices(DEC_4 + hours * 3600)
+        use_transport(
+            provider,
+            lambda request: (permanent if "interval" in request.url.params else recent)(request),
+        )
+
+        if complete:
+            bars = provider.fetch_ohlcv(RECENT_TOKEN, "2026-12-04", "2026-12-04", "hourly")
+            assert bars.height == 24
+        else:
+            with pytest.raises(DataNotAvailableError, match="no longer holds at this resolution"):
+                provider.fetch_ohlcv(RECENT_TOKEN, "2026-12-04", "2026-12-04", "hourly")
+
     @pytest.mark.parametrize("listed", [DEC_4 - 90 * DAY, DEC_4 - 40 * DAY])
     def test_expired_hourly_samples_raise(self, provider, use_transport, listed):
         """Prevents: an hourly panel that starts after the requested start without an error, for

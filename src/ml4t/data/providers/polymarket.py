@@ -539,6 +539,10 @@ class PolymarketProvider(BaseProvider):
             if start_seconds <= t and t + bucket_seconds <= end_seconds + 1
         )
 
+    def _next_bucket(self, seconds: int, bucket_seconds: int) -> int:
+        """Return the start of the first bucket that does not begin before ``seconds``."""
+        return seconds + (self.BUCKET_ORIGIN - seconds) % bucket_seconds
+
     def _spacing_at(self, seconds: int) -> int:
         """Return the distance between permanent samples at a time."""
         if seconds < self.ARCHIVE_SPACING_UNTIL:
@@ -556,19 +560,19 @@ class PolymarketProvider(BaseProvider):
         """Return whether the finer samples are complete from ``start_seconds`` on.
 
         ``first`` is the permanent sample whose hours hold the first bucket of the range. The
-        server deletes samples oldest first, so one that survives before that bucket proves the
-        rest complete. Where the token has no sample in the three hours before ``first``, the
-        first fine price has to equal the permanent one, which is the first price observed.
-        That comparison misses one case: samples that expired in the first three hours after a
-        listing or a pause in trading, followed by the same price.
+        server deletes samples oldest first and in whole hours or days, so one that survives in
+        or before that bucket proves the rest complete. Where the token has no sample in the
+        three hours before ``first``, the first fine price has to equal the permanent one, which
+        is the first price observed. That comparison misses one case: samples that expired in
+        the first three hours after a listing or a pause in trading, followed by the same price.
         """
         if first < self.ARCHIVE_SPACING_UNTIL:
             return False
         width = self.PERMANENT_BUCKET_SECONDS
         start = first - width if first - width in history else first
         samples = self._request_price_windows(token_id, bucket_seconds, start, first + width - 1)
-        aligned_start = start_seconds + (self.BUCKET_ORIGIN - start_seconds) % bucket_seconds
-        if any(t < max(first, aligned_start) for t in samples):
+        aligned_start = self._next_bucket(start_seconds, bucket_seconds)
+        if any(t <= max(first, aligned_start) for t in samples):
             return True
         return start == first and bool(samples) and samples[min(samples)] == history[first]
 
@@ -583,7 +587,7 @@ class PolymarketProvider(BaseProvider):
         the one cut at its end with the settlement price.
         """
         width = self.PRICE_HISTORY_MAX_WINDOW_SECONDS // bucket_seconds * bucket_seconds
-        first = start_seconds + (self.BUCKET_ORIGIN - start_seconds) % bucket_seconds
+        first = self._next_bucket(start_seconds, bucket_seconds)
         stop = end_seconds + 1 - (end_seconds + 1 - self.BUCKET_ORIGIN) % bucket_seconds
         points: dict[int, float] = {}
         for window_start in range(first, stop, width):

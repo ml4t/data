@@ -163,6 +163,11 @@ permanently; its API answers a request for deleted samples with an empty or shor
 provider compares the range with the permanent series and raises `DataNotAvailableError` instead of
 returning a shortened panel. A range without trading returns an empty frame.
 
+One gap cannot be detected, because the API reports neither the first trade nor its retention. If
+samples expired within the first three hours after a listing or a pause in trading, and the oldest
+remaining price equals the first one, up to three hours at the start of the range are missing
+without an error.
+
 For resolved markets the API ends every window with the settlement price, including windows that
 end before the resolution. The provider removes this point.
 
