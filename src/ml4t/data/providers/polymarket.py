@@ -627,8 +627,8 @@ class PolymarketProvider(BaseProvider):
         server deletes samples oldest first, so one that survives before that bucket proves the
         rest complete. Where the token has no sample in the three hours before ``first``, the
         first fine price has to equal the permanent one, which is the first price observed.
-        That comparison misses one case: samples that expired in the token's first three hours
-        of trading, followed by the same price.
+        That comparison misses one case: samples that expired in the first three hours after a
+        listing or a pause in trading, followed by the same price.
         """
         if first < self.ARCHIVE_SPACING_UNTIL:
             return False
