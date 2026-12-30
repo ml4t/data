@@ -585,7 +585,7 @@ class PolymarketProvider(BaseProvider):
             default=None,
         )
         if first is not None and not (
-            self._has_fine_samples(token_id, history, first, bucket_seconds)
+            self._has_fine_samples(token_id, history, first, start_seconds, bucket_seconds)
             if bucket_seconds < width
             else self._spacing_at(first) <= max(spacing_seconds, width)
         ):
@@ -614,22 +614,31 @@ class PolymarketProvider(BaseProvider):
         return self.PERMANENT_BUCKET_SECONDS
 
     def _has_fine_samples(
-        self, token_id: str, history: dict[int, float], first: int, bucket_seconds: int
+        self,
+        token_id: str,
+        history: dict[int, float],
+        first: int,
+        start_seconds: int,
+        bucket_seconds: int,
     ) -> bool:
-        """Return whether the finer samples are complete from the permanent sample ``first`` on.
+        """Return whether the finer samples are complete from ``start_seconds`` on.
 
-        The server deletes samples oldest first, so they are complete if the three hours before
-        still have some. Where the token has no sample in those hours, the first fine price
-        after ``first`` has to equal the permanent one, which is the first price observed.
+        ``first`` is the permanent sample whose hours hold the first bucket of the range. The
+        server deletes samples oldest first, so one that survives before that bucket proves the
+        rest complete. Where the token has no sample in the three hours before ``first``, the
+        first fine price has to equal the permanent one, which is the first price observed.
+        That comparison misses one case: samples that expired in the token's first three hours
+        of trading, followed by the same price.
         """
         if first < self.ARCHIVE_SPACING_UNTIL:
             return False
         width = self.PERMANENT_BUCKET_SECONDS
         start = first - width if first - width in history else first
         samples = self._request_price_windows(token_id, bucket_seconds, start, first + width - 1)
-        if start < first:
-            return any(t < first for t in samples)
-        return bool(samples) and samples[min(samples)] == history[first]
+        aligned_start = start_seconds + (self.BUCKET_ORIGIN - start_seconds) % bucket_seconds
+        if any(t < max(first, aligned_start) for t in samples):
+            return True
+        return start == first and bool(samples) and samples[min(samples)] == history[first]
 
     def _request_price_windows(
         self, token_id: str, bucket_seconds: int, start_seconds: int, end_seconds: int
@@ -1550,7 +1559,7 @@ class PolymarketProvider(BaseProvider):
             DataNotAvailableError: The token has history in the range that Polymarket no
                 longer holds at the requested step.
         """
-        start_seconds = to_unix_seconds(start)
+        start_seconds = to_unix_seconds(start, round_up=True)
         end_seconds = to_unix_seconds(end)
         if start_seconds is None or end_seconds is None or end_seconds < start_seconds:
             raise DataValidationError(

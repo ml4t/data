@@ -372,6 +372,32 @@ class TestCandles:
         with pytest.raises(DataNotAvailableError, match="no longer holds at this resolution"):
             provider.fetch_candles(RECENT_TOKEN, DEC_4 - 40 * DAY, DEC_4 - 30 * DAY)
 
+    def test_range_that_starts_after_the_oldest_sample_is_returned(self, provider, use_transport):
+        """Prevents: an error for a complete range, because the three-hour bucket it starts in
+        began before the oldest sample."""
+        permanent = _continuous_prices(DEC_4 - 90 * DAY)
+        recent = _continuous_prices(DEC_4 - 40 * DAY + 3600)
+        use_transport(
+            provider,
+            lambda request: (permanent if "interval" in request.url.params else recent)(request),
+        )
+
+        candles = provider.fetch_candles(
+            RECENT_TOKEN, DEC_4 - 40 * DAY + 3600 + 1800, DEC_4 - 39 * DAY - 1
+        )
+
+        assert candles.height == 22
+
+    def test_no_price_from_before_a_fractional_start(self, provider, use_transport):
+        """Prevents: a bucket that began half a second before ``start``."""
+        use_transport(provider, _continuous_prices(DEC_4 - DAY))
+
+        candles = provider.fetch_candles(
+            RECENT_TOKEN, "2026-12-04T12:00:00.500Z", "2026-12-04T15:59:59Z"
+        )
+
+        assert candles["timestamp"][0] == datetime(2026, 12, 4, 13, tzinfo=UTC)
+
     def test_partly_expired_range_raises(self, provider, use_transport):
         """Prevents: a panel that starts weeks after the requested start without an error."""
         permanent = _continuous_prices(DEC_4 - 90 * DAY)

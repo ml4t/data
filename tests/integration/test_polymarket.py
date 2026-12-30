@@ -560,11 +560,16 @@ class TestPolymarketResolvedHistory:
         if market is None:
             pytest.skip("no liquid open market is older than 30 days")
 
-        candles = provider.fetch_candles(
-            json.loads(market["clobTokenIds"])[0], now - timedelta(days=20), now
-        )
+        token_id = json.loads(market["clobTokenIds"])[0]
+        start, end = now - timedelta(days=20), now - timedelta(days=1)
+        stored = provider.fetch_candles(token_id, start, end, fidelity_minutes=180)
+        if stored.is_empty() or stored["timestamp"][-1] - stored["timestamp"][0] < timedelta(16):
+            pytest.skip("the market did not trade on both sides of the first window's end")
 
-        assert candles.height > 15 * 24  # more than one 15-day window of hourly samples
+        candles = provider.fetch_candles(token_id, start, end)
+
+        # Every stored three-hour sample has hourly samples inside its three hours.
+        assert set(stored["timestamp"]) <= set(candles["timestamp"].dt.truncate("3h"))
         assert candles["price"].is_between(0.0, 1.0).all()
         assert candles["timestamp"].is_sorted()
 
