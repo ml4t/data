@@ -1,14 +1,13 @@
 """Polymarket prediction market data provider.
 
 Polymarket is the largest prediction market by volume, operating on Polygon blockchain.
-Their CLOB (Central Limit Order Book) API provides historical price data for all markets.
+The Data API provides historical prices for all markets.
 
 API Documentation:
-- CLOB Timeseries: https://docs.polymarket.com/developers/CLOB/timeseries
+- Price history: https://docs.polymarket.com/api-reference/markets/get-a-tokens-price-history
 - Gamma Markets: https://docs.polymarket.com/developers/gamma-markets-api/get-markets
 
 Rate Limits:
-- CLOB API: ~60 requests per minute (estimated)
 - Gamma API: ~30 requests per minute (estimated)
 
 Market Structure:
@@ -30,10 +29,13 @@ Example:
 """
 
 import json
-from datetime import datetime, timedelta
+import time
+from collections.abc import Iterator
+from datetime import UTC, datetime
 from math import isfinite
 from typing import Any, ClassVar
 
+import httpx
 import polars as pl
 import structlog
 
@@ -47,6 +49,10 @@ from ml4t.data.core.exceptions import (
 from ml4t.data.providers.base import BaseProvider
 
 logger = structlog.get_logger()
+
+
+def _iso_utc(seconds: int) -> str:
+    return datetime.fromtimestamp(seconds, UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 class PolymarketProvider(BaseProvider):
@@ -68,13 +74,30 @@ class PolymarketProvider(BaseProvider):
 
     # Conservative rate limit: 30 req/min
     DEFAULT_RATE_LIMIT: ClassVar[tuple[int, float]] = (30, 60.0)
-    HISTORY_CHUNK_DAYS: ClassVar[int] = 14
     MARKET_PAGE_SIZE: ClassVar[int] = 500
     MAX_MARKET_SCAN: ClassVar[int] = 5000
 
     # API base URLs
-    CLOB_URL: ClassVar[str] = "https://clob.polymarket.com"
     GAMMA_URL: ClassVar[str] = "https://gamma-api.polymarket.com"
+    DATA_API_URL: ClassVar[str] = "https://data-api.polymarket.com"
+
+    # GET /v2/prices-history rejects a start..end span longer than 15 days and buckets
+    # outside 60..86400 seconds (HTTP 400), and returns at most 10,000 points per page.
+    PRICE_HISTORY_MAX_WINDOW_SECONDS: ClassVar[int] = 15 * 86_400
+    PRICE_HISTORY_PAGE_SIZE: ClassVar[int] = 10_000
+
+    # Buckets of three hours and more are kept permanently; finer ones expire after weeks.
+    PERMANENT_BUCKET_SECONDS: ClassVar[int] = 10_800
+    # Before 2026-07-06T00:00Z the permanent series holds one point per twelve hours, also
+    # when three-hour buckets are requested (measured 2026-12-30).
+    ARCHIVE_SPACING_SECONDS: ClassVar[int] = 43_200
+    ARCHIVE_SPACING_UNTIL: ClassVar[int] = 1_783_296_000
+    # The permanent series trails the market by hours (8.3 measured 2026-12-30), so its newest
+    # buckets are filled from five-minute samples.
+    RECENT_BUCKET_SECONDS: ClassVar[int] = 300
+    RECENT_WINDOW_SECONDS: ClassVar[int] = 7 * 86_400
+    # Buckets of every size are counted from this instant (2000-01-03T00:00Z).
+    BUCKET_ORIGIN: ClassVar[int] = 946_857_600
 
     # Map common frequency names to Polymarket interval values
     INTERVAL_MAP: ClassVar[dict[str, str]] = {
@@ -93,20 +116,14 @@ class PolymarketProvider(BaseProvider):
         "max": "max",
     }
 
-    # Fidelity in minutes for each interval (for OHLC aggregation)
-    FIDELITY_MAP: ClassVar[dict[str, int]] = {
-        "1m": 1,
-        "minute": 1,
-        "1h": 60,
-        "hourly": 60,
-        "hour": 60,
-        "6h": 360,
-        "1d": 1440,
-        "daily": 1440,
-        "day": 1440,
-        "1w": 10080,
-        "weekly": 10080,
-        "week": 10080,
+    # Bar length in seconds for each interval ("max" yields daily bars)
+    BAR_SECONDS: ClassVar[dict[str, int]] = {
+        "1m": 60,
+        "1h": 3_600,
+        "6h": 21_600,
+        "1d": 86_400,
+        "1w": 604_800,
+        "max": 86_400,
     }
 
     def __init__(
@@ -359,111 +376,271 @@ class PolymarketProvider(BaseProvider):
             details={"outcome": outcome, "clobTokenIds": clob_ids, "tokens": tokens},
         )
 
-    def _fetch_price_history(
-        self,
-        token_id: str,
-        start: str,
-        end: str,
-        interval: str = "1d",
-    ) -> list[dict[str, Any]]:
-        """Fetch raw price history from CLOB API.
-
-        Args:
-            token_id: Token ID to fetch
-            start: Start date (YYYY-MM-DD)
-            end: End date (YYYY-MM-DD)
-            interval: Data interval (1m, 1h, 6h, 1d, 1w)
-
-        Returns:
-            List of price points [{t: timestamp, p: price}, ...]
-        """
-        try:
-            start_dt = datetime.strptime(start, "%Y-%m-%d")
-            end_dt = datetime.strptime(end, "%Y-%m-%d")
-
-            history: list[dict[str, Any]] = []
-            chunk_days = self.HISTORY_CHUNK_DAYS if interval != "max" else self.MAX_MARKET_SCAN
-            chunk_start = start_dt
-
-            while chunk_start <= end_dt:
-                chunk_end = min(chunk_start + timedelta(days=chunk_days - 1), end_dt)
-                chunk_end = chunk_end.replace(hour=23, minute=59, second=59)
-                history.extend(
-                    self._fetch_price_history_chunk(
-                        token_id,
-                        int(chunk_start.timestamp()),
-                        int(chunk_end.timestamp()),
-                        interval,
-                    )
-                )
-                chunk_start = (chunk_end + timedelta(seconds=1)).replace(
-                    hour=0,
-                    minute=0,
-                    second=0,
-                )
-
-            deduped: dict[int, dict[str, Any]] = {}
-            dropped = 0
-            for entry in history:
-                timestamp = entry.get("t")
-                if isinstance(timestamp, int) and not isinstance(timestamp, bool):
-                    normalized_timestamp = timestamp
-                    deduped[normalized_timestamp] = {**entry, "t": normalized_timestamp}
-                elif isinstance(timestamp, float) and isfinite(timestamp):
-                    normalized_timestamp = int(timestamp)
-                    deduped[normalized_timestamp] = {**entry, "t": normalized_timestamp}
-                else:
-                    dropped += 1
-            if dropped:
-                self.logger.warning(
-                    "Dropped Polymarket price history entries with invalid timestamps",
-                    dropped=dropped,
-                    total=len(history),
-                )
-            return [deduped[timestamp] for timestamp in sorted(deduped)]
-        except (RateLimitError, NetworkError, SymbolNotFoundError):
-            raise
-        except Exception as err:
-            raise NetworkError(
-                provider="polymarket",
-                message=f"Failed to fetch price history for token {token_id}",
-            ) from err
-
-    def _fetch_price_history_chunk(
-        self,
-        token_id: str,
-        start_ts: int,
-        end_ts: int,
-        interval: str,
-    ) -> list[dict[str, Any]]:
-        """Fetch a single chunk of raw price history from the CLOB API."""
-        endpoint = f"{self.CLOB_URL}/prices-history"
-        params = {
-            "market": token_id,
-            "startTs": start_ts,
-            "endTs": end_ts,
-            "interval": interval,
-        }
-
+    def _request_json(
+        self, url: str, *, resource: str, params: dict[str, Any] | None = None
+    ) -> dict[str, Any]:
+        """GET a JSON object, with HTTP and transport failures as provider errors."""
         self._acquire_rate_limit()
-        response = self.session.get(endpoint, params=params)
-
+        try:
+            response = self.session.get(url, params=params)
+        except httpx.HTTPError as err:
+            raise NetworkError(
+                provider="polymarket", message=f"Request failed for {resource}: {err}"
+            ) from err
         if response.status_code == 429:
             raise RateLimitError(provider="polymarket", retry_after=60.0)
-        if response.status_code == 404:
-            raise SymbolNotFoundError(
-                provider="polymarket",
-                symbol=token_id,
-                details={"type": "token_id"},
-            )
         if response.status_code != 200:
             raise NetworkError(
                 provider="polymarket",
-                message=f"HTTP {response.status_code}: {response.text[:200]}",
+                message=f"HTTP {response.status_code} for {resource}: {response.text[:200]}",
             )
+        try:
+            payload = response.json()
+        except ValueError as err:
+            raise DataValidationError(
+                provider="polymarket", message=f"Malformed JSON response for {resource}"
+            ) from err
+        if not isinstance(payload, dict):
+            raise DataValidationError(
+                provider="polymarket", message=f"Expected a JSON object for {resource}"
+            )
+        return payload
 
-        data = response.json()
-        return data.get("history", [])
+    def _iter_v2_pages(
+        self, path: str, *, resource: str, params: dict[str, Any]
+    ) -> Iterator[list[Any]]:
+        """Yield the ``data`` list of each page of a cursor-paginated Data API v2 resource.
+
+        Short or empty pages can still carry a continuation cursor, so only the envelope
+        ends the walk.
+
+        Raises:
+            DataValidationError: Malformed envelope or a repeated cursor.
+        """
+        request_params = dict(params)
+        seen_cursors: set[str] = set()
+        while True:
+            payload = self._request_json(
+                f"{self.DATA_API_URL}{path}", resource=resource, params=request_params
+            )
+            rows, pagination = payload.get("data"), payload.get("pagination")
+            if not isinstance(rows, list) or not isinstance(pagination, dict):
+                raise DataValidationError(
+                    provider="polymarket", message=f"Expected v2 data/pagination for {resource}"
+                )
+            has_more, cursor = pagination.get("has_more"), pagination.get("next_cursor")
+            if (
+                not isinstance(has_more, bool)
+                or (has_more and (not isinstance(cursor, str) or not cursor))
+                or (not has_more and cursor is not None)
+            ):
+                raise DataValidationError(
+                    provider="polymarket", message=f"Malformed v2 pagination for {resource}"
+                )
+            if cursor is not None and cursor in seen_cursors:
+                raise DataValidationError(
+                    provider="polymarket", message=f"Page cursor repeated for {resource}"
+                )
+            yield rows
+            if not has_more:
+                return
+            seen_cursors.add(cursor)
+            request_params["cursor"] = cursor
+
+    def _request_price_points(
+        self, token_id: str, bucket_seconds: int, window: dict[str, Any]
+    ) -> dict[int, float]:
+        """Return bucket start -> price for one ``GET /v2/prices-history`` window.
+
+        A bucket's price is the first observation inside it. The server closes a window with
+        one extra point of ``resolution_seconds`` 0. For a resolved market that point is the
+        settlement price, and the server stamps it inside whatever window was requested, also
+        one that ended months before the resolution. It is dropped, so that no past price is
+        the outcome; ``fetch_markets`` reports the settlement value and its time.
+        """
+        resource = f"price history for token {token_id}"
+        params = {
+            "token_id": token_id,
+            "bucket_seconds": bucket_seconds,
+            "limit": self.PRICE_HISTORY_PAGE_SIZE,
+            **window,
+        }
+        points: dict[int, float] = {}
+        for page in self._iter_v2_pages("/v2/prices-history", resource=resource, params=params):
+            for point in page:
+                try:
+                    timestamp, price = point["timestamp"], point["price"]
+                    resolution = point["resolution_seconds"]
+                    if any(isinstance(value, bool) for value in (timestamp, price, resolution)):
+                        raise ValueError("boolean field")
+                    seconds, value = int(timestamp), float(price)
+                    if seconds != timestamp or not isfinite(value):
+                        raise ValueError("non-integer timestamp or non-finite price")
+                    bucketed = int(resolution) > 0
+                except (KeyError, TypeError, ValueError) as err:
+                    raise DataValidationError(
+                        provider="polymarket",
+                        message=f"Malformed price point for {resource}: {point!r}",
+                        field="data",
+                    ) from err
+                if bucketed:
+                    points[seconds] = value
+        return points
+
+    def _fetch_price_points(
+        self,
+        token_id: str,
+        start_seconds: int,
+        end_seconds: int,
+        bucket_seconds: int,
+        spacing_seconds: int,
+    ) -> list[tuple[int, float]]:
+        """Return the sorted (bucket start, price) samples of one token in a closed range.
+
+        Args:
+            token_id: Outcome token id.
+            start_seconds: Range start (Unix seconds), inclusive.
+            end_seconds: Range end (Unix seconds), inclusive.
+            bucket_seconds: Requested sampling step.
+            spacing_seconds: Widest distance between samples the caller can use.
+
+        Raises:
+            DataNotAvailableError: Polymarket holds history of the token in the range, but not
+                at the requested resolution back to its first sample.
+        """
+        history = self._request_price_points(
+            token_id, self.PERMANENT_BUCKET_SECONDS, {"interval": "max"}
+        )
+        width = self.PERMANENT_BUCKET_SECONDS
+        first = min(
+            (t for t in history if t <= end_seconds and t + self._spacing_at(t) > start_seconds),
+            default=None,
+        )
+        if first is not None and not (
+            self._has_fine_samples(token_id, history, first, start_seconds, bucket_seconds)
+            if bucket_seconds < width
+            else self._spacing_at(first) <= max(spacing_seconds, width)
+        ):
+            raise self._resolution_unavailable(
+                token_id, start_seconds, end_seconds, spacing_seconds, first
+            )
+        if bucket_seconds < width:
+            points = self._request_price_windows(
+                token_id, bucket_seconds, start_seconds, end_seconds
+            )
+            return sorted(points.items())
+
+        history |= self._fetch_recent_points(
+            token_id, max(start_seconds, max(history, default=0) + width), end_seconds
+        )
+        return sorted(
+            (t, price)
+            for t, price in self._first_per_bucket(history, bucket_seconds).items()
+            if start_seconds <= t and t + bucket_seconds <= end_seconds + 1
+        )
+
+    def _spacing_at(self, seconds: int) -> int:
+        """Return the distance between permanent samples at a time."""
+        if seconds < self.ARCHIVE_SPACING_UNTIL:
+            return self.ARCHIVE_SPACING_SECONDS
+        return self.PERMANENT_BUCKET_SECONDS
+
+    def _has_fine_samples(
+        self,
+        token_id: str,
+        history: dict[int, float],
+        first: int,
+        start_seconds: int,
+        bucket_seconds: int,
+    ) -> bool:
+        """Return whether the finer samples are complete from ``start_seconds`` on.
+
+        ``first`` is the permanent sample whose hours hold the first bucket of the range. The
+        server deletes samples oldest first, so one that survives before that bucket proves the
+        rest complete. Where the token has no sample in the three hours before ``first``, the
+        first fine price has to equal the permanent one, which is the first price observed.
+        That comparison misses one case: samples that expired in the first three hours after a
+        listing or a pause in trading, followed by the same price.
+        """
+        if first < self.ARCHIVE_SPACING_UNTIL:
+            return False
+        width = self.PERMANENT_BUCKET_SECONDS
+        start = first - width if first - width in history else first
+        samples = self._request_price_windows(token_id, bucket_seconds, start, first + width - 1)
+        aligned_start = start_seconds + (self.BUCKET_ORIGIN - start_seconds) % bucket_seconds
+        if any(t < max(first, aligned_start) for t in samples):
+            return True
+        return start == first and bool(samples) and samples[min(samples)] == history[first]
+
+    def _request_price_windows(
+        self, token_id: str, bucket_seconds: int, start_seconds: int, end_seconds: int
+    ) -> dict[int, float]:
+        """Return the buckets that lie inside a closed range, in windows of at most 15 days.
+
+        A bucket that ends after the range is left out, because its price may have been
+        observed after ``end_seconds``. Windows begin and end on bucket boundaries: the server
+        prices a bucket that a window cuts at its start from the remainder only, and replaces
+        the one cut at its end with the settlement price.
+        """
+        width = self.PRICE_HISTORY_MAX_WINDOW_SECONDS // bucket_seconds * bucket_seconds
+        first = start_seconds + (self.BUCKET_ORIGIN - start_seconds) % bucket_seconds
+        stop = end_seconds + 1 - (end_seconds + 1 - self.BUCKET_ORIGIN) % bucket_seconds
+        points: dict[int, float] = {}
+        for window_start in range(first, stop, width):
+            points |= self._request_price_points(
+                token_id,
+                bucket_seconds,
+                {"start": window_start, "end": min(window_start + width, stop)},
+            )
+        return {t: p for t, p in points.items() if first <= t < stop}
+
+    def _fetch_recent_points(
+        self, token_id: str, start_seconds: int, end_seconds: int
+    ) -> dict[int, float]:
+        """Return the three-hour samples that the permanent series does not contain yet.
+
+        The first five-minute sample of three hours is the price the permanent series later
+        stores for them. Only the last seven days are requested, which exceeds the delay.
+        """
+        now = int(time.time())
+        window_start = max(start_seconds, now - self.RECENT_WINDOW_SECONDS)
+        window_end = min(end_seconds, now)
+        if window_start > window_end:
+            return {}
+        samples = self._request_price_windows(
+            token_id, self.RECENT_BUCKET_SECONDS, window_start, window_end
+        )
+        points = self._first_per_bucket(samples, self.PERMANENT_BUCKET_SECONDS)
+        return {t: p for t, p in points.items() if t >= window_start}
+
+    @staticmethod
+    def _first_per_bucket(points: dict[int, float], bucket_seconds: int) -> dict[int, float]:
+        """Return the first price in each UTC bucket, keyed by the bucket's start."""
+        first: dict[int, float] = {}
+        for seconds in sorted(points):
+            first.setdefault(seconds - seconds % bucket_seconds, points[seconds])
+        return first
+
+    def _resolution_unavailable(
+        self,
+        token_id: str,
+        start_seconds: int,
+        end_seconds: int,
+        step_seconds: int,
+        first_seconds: int,
+    ) -> DataNotAvailableError:
+        """Build the error for a range that is stored only at a coarser resolution."""
+        return DataNotAvailableError(
+            provider="polymarket",
+            symbol=f"token {token_id}",
+            start=_iso_utc(start_seconds),
+            end=_iso_utc(end_seconds),
+            frequency=f"{step_seconds}-second",
+            reason=(
+                f"the token has history from {_iso_utc(first_seconds)} that Polymarket no longer "
+                "holds at this resolution; request daily bars or a later start"
+            ),
+        )
 
     def _aggregate_to_ohlc(
         self,
@@ -473,8 +650,7 @@ class PolymarketProvider(BaseProvider):
     ) -> pl.DataFrame:
         """Aggregate price-only data to OHLC format.
 
-        For high-frequency data, aggregates to target interval.
-        For sparse data, uses price as all OHLC values.
+        A bar is stamped with the start of its interval, also when it holds a single price.
 
         Args:
             price_data: List of {t: timestamp, p: price} dictionaries
@@ -522,34 +698,19 @@ class PolymarketProvider(BaseProvider):
             }
             period = period_map.get(target_interval.lower(), "1d")
 
-            # Check if we have enough data points to aggregate
-            if len(df) > 1:
-                # Aggregate using group_by_dynamic
-                df_ohlc = (
-                    df.sort("timestamp")
-                    .group_by_dynamic("timestamp", every=period)
-                    .agg(
-                        [
-                            pl.col("price").first().alias("open"),
-                            pl.col("price").max().alias("high"),
-                            pl.col("price").min().alias("low"),
-                            pl.col("price").last().alias("close"),
-                            pl.len().alias("volume"),  # Count of price points as proxy for volume
-                        ]
-                    )
-                )
-            else:
-                # Single data point - use price for all OHLC
-                df_ohlc = df.select(
+            df_ohlc = (
+                df.sort("timestamp")
+                .group_by_dynamic("timestamp", every=period)
+                .agg(
                     [
-                        "timestamp",
-                        pl.col("price").alias("open"),
-                        pl.col("price").alias("high"),
-                        pl.col("price").alias("low"),
-                        pl.col("price").alias("close"),
-                        pl.lit(1.0).alias("volume"),
+                        pl.col("price").first().alias("open"),
+                        pl.col("price").max().alias("high"),
+                        pl.col("price").min().alias("low"),
+                        pl.col("price").last().alias("close"),
+                        pl.len().alias("volume"),  # Count of price points as proxy for volume
                     ]
                 )
+            )
 
             # Add symbol
             df_ohlc = df_ohlc.with_columns(
@@ -643,7 +804,11 @@ class PolymarketProvider(BaseProvider):
         Prices represent probabilities (0.00 to 1.00):
         - 0.65 means 65% implied probability of event occurring
 
-        Note: Volume is a proxy based on number of price updates.
+        Bars are built from price samples, and volume counts the samples in the bar; it is not
+        traded volume. Minute and hourly bars use one-minute and one-hour samples, which
+        Polymarket deletes after weeks. Six-hour, daily and weekly bars use its permanent
+        three-hour samples, which are twelve hours apart before 2026-07-06: a daily bar then
+        rests on two samples (00:00 and 12:00 UTC) instead of eight.
 
         Args:
             symbol: Market identifier (slug, condition_id, or token_id)
@@ -659,6 +824,10 @@ class PolymarketProvider(BaseProvider):
         Returns:
             Polars DataFrame with OHLCV data
 
+        Raises:
+            DataNotAvailableError: The market traded in the range before the oldest sample
+                fine enough for ``frequency``. No shortened panel is returned.
+
         Example:
             >>> provider = PolymarketProvider()
             >>> # Daily data by slug
@@ -667,10 +836,10 @@ class PolymarketProvider(BaseProvider):
             ...     "2024-01-01", "2024-12-31"
             ... )
             >>>
-            >>> # Hourly data for NO outcome
+            >>> # Hourly data for NO outcome (recent weeks only)
             >>> data = provider.fetch_ohlcv(
             ...     "will-bitcoin-exceed-100k-2025",
-            ...     "2024-01-01", "2024-12-31",
+            ...     "2026-12-01", "2026-12-14",
             ...     frequency="hourly",
             ...     outcome="no"
             ... )
@@ -705,20 +874,19 @@ class PolymarketProvider(BaseProvider):
             token_id = self.resolve_symbol(symbol, outcome)
             display_symbol = f"{symbol}:{outcome.upper()}"
 
-        # Fetch price history
-        # For better OHLC, fetch at higher frequency and aggregate
-        fetch_interval = interval
-        if interval in ("1d", "1w") and frequency.lower() in ("daily", "day", "1d"):
-            # Fetch hourly for daily aggregation (if data is dense)
-            fetch_interval = "1h"
-        elif interval == "1w":
-            # Fetch daily for weekly aggregation
-            fetch_interval = "1d"
-
-        price_data = self._fetch_price_history(token_id, start, end, fetch_interval)
+        bar_seconds = self.BAR_SECONDS[interval]
+        points = self._fetch_price_points(
+            token_id,
+            int(datetime.strptime(start, "%Y-%m-%d").replace(tzinfo=UTC).timestamp()),
+            int(datetime.strptime(end, "%Y-%m-%d").replace(tzinfo=UTC).timestamp()) + 86_399,
+            bucket_seconds=min(bar_seconds, self.PERMANENT_BUCKET_SECONDS),
+            spacing_seconds=bar_seconds,
+        )
 
         # Aggregate to OHLC
-        df = self._aggregate_to_ohlc(price_data, display_symbol, frequency)
+        df = self._aggregate_to_ohlc(
+            [{"t": seconds, "p": price} for seconds, price in points], display_symbol, frequency
+        )
 
         df = self._validate_ohlcv(df, self.name, display_symbol)
 
@@ -769,7 +937,7 @@ class PolymarketProvider(BaseProvider):
                 df = self.fetch_ohlcv(symbol, start, end, frequency, outcome)
                 if not df.is_empty():
                     dataframes.append(df)
-            except (SymbolNotFoundError, DataNotAvailableError) as err:
+            except SymbolNotFoundError as err:
                 self.logger.warning(f"No data for {outcome} outcome: {err}")
 
         if not dataframes:

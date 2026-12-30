@@ -153,31 +153,39 @@ print(f"Volume: ${meta.get('volume', 0):,.2f}")
 print(f"End Date: {meta.get('endDate')}")
 ```
 
+## Price History
+
+`fetch_ohlcv()` builds its bars from price samples of the Data API's `GET /v2/prices-history`. A
+sample is the first price observed in its time bucket. `volume` counts the samples in a bar and is
+not traded volume. Polymarket deletes fine samples after a while and keeps only coarse ones
+permanently; its API answers a request for deleted samples with an empty or shortened list. The
+provider compares the range with the permanent series and raises `DataNotAvailableError` instead of
+returning a shortened panel. A range without trading returns an empty frame.
+
+For resolved markets the API ends every window with the settlement price, including windows that
+end before the resolution. The provider removes this point.
+
 ## Supported Frequencies
 
-| Frequency | API Interval | Notes |
-|-----------|--------------|-------|
-| `minute` / `1m` | 1m | High resolution |
-| `hourly` / `1h` | 1h | Standard |
-| `6h` | 6h | Medium resolution |
-| `daily` / `1d` | 1d | Recommended |
-| `weekly` / `1w` | 1w | Low resolution |
+| Frequency | Samples per bar | Available for |
+|-----------|-----------------|---------------|
+| `minute` / `1m` | 1 (1-minute samples) | The last 7 days |
+| `hourly` / `1h` | 1 (1-hour samples) | The last 85 days |
+| `6h` | 2 (3-hour samples) | From 2026-07-06 |
+| `daily` / `1d` | 8 (3-hour samples); 2 before 2026-07-06, at 00:00 and 12:00 UTC | All history |
+| `weekly` / `1w` | 56 (3-hour samples); 14 before 2026-07-06 | All history |
+
+The high and low of a bar are the highest and lowest sample, and its close is the last sample: for
+a full day the price at 21:00 UTC, or at 12:00 UTC before 2026-07-06. A range that starts earlier
+than the table allows raises `DataNotAvailableError` if the market traded then.
 
 ## API Limitations
 
 ### Date Range Limits
 
-The CLOB API has date range limits, especially for high-frequency data:
-- **7 days** is safe for all frequencies
-- Longer ranges may return `HTTP 400: interval is too long` error
-
-```python
-# Safe: 7-day range
-df = provider.fetch_ohlcv("market-slug", "2025-12-01", "2025-12-07")
-
-# May fail: 30-day range with hourly data
-df = provider.fetch_ohlcv("market-slug", "2025-11-01", "2025-12-01", frequency="hourly")
-```
+The API rejects explicit price-history windows longer than 15 days with HTTP 400. For minute and
+hourly samples the provider sends one request per 15 days. Coarser samples of a token's whole
+history take one request, plus one for the newest hours, which the permanent series receives late.
 
 ### Closed Markets
 
@@ -231,7 +239,7 @@ print(combined.group_by("symbol").agg(pl.col("close").last()))
 
 ## API Documentation Links
 
-- **CLOB Timeseries**: https://docs.polymarket.com/developers/clob-api/price-history
+- **Price history**: https://docs.polymarket.com/api-reference/markets/get-a-tokens-price-history
 - **Gamma Markets API**: https://docs.polymarket.com/developers/gamma-markets-api/get-markets
 - **py-clob-client**: https://github.com/Polymarket/py-clob-client
 
