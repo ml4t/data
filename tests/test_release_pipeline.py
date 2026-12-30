@@ -29,13 +29,21 @@ from scripts.verify_published_release import published_release_failures
 
 COMMIT = "a" * 40
 TREE = "b" * 40
-VERSION = "1.2.3"
+VERSION = "0.1.23"
 REPOSITORY_ROOT = Path(__file__).parents[1]
 
 
-@pytest.mark.parametrize("version", ["1.2", "v1.2.3", "1.2.3.dev1", "1.2.3.post1", "1.2.3+local"])
+@pytest.mark.parametrize(
+    "version", ["0.1", "v0.1.23", "0.1.23.dev1", "0.1.23.post1", "0.1.23+local"]
+)
 def test_release_preflight_rejects_ambiguous_versions(version: str) -> None:
     assert version_failure(version) is not None
+
+
+@pytest.mark.parametrize("version", ["0.2.0", "0.5.0", "1.1.9", "1!0.1.9"])
+def test_release_preflight_rejects_other_release_series(version: str) -> None:
+    """Prevents: maintenance code published as the newest version on PyPI."""
+    assert version_failure(version) == "release version does not belong to 0.1.x"
 
 
 def test_release_preflight_requires_exact_unpublished_main_candidate() -> None:
@@ -45,7 +53,7 @@ def test_release_preflight_requires_exact_unpublished_main_candidate() -> None:
             candidate_sha=COMMIT,
             checked_out_sha=COMMIT,
             workflow_sha=COMMIT,
-            main_sha=COMMIT,
+            branch_sha=COMMIT,
             publication=PublicationState(False, False, False),
         )
         == []
@@ -55,7 +63,7 @@ def test_release_preflight_requires_exact_unpublished_main_candidate() -> None:
         candidate_sha=COMMIT,
         checked_out_sha="c" * 40,
         workflow_sha="d" * 40,
-        main_sha="e" * 40,
+        branch_sha="e" * 40,
         publication=PublicationState(True, True, True),
     )
     assert len(failures) == 6
@@ -87,12 +95,12 @@ def test_candidate_manifest_records_exact_artifact_bytes(tmp_path: Path) -> None
     dist = candidate / "dist"
     dist.mkdir(parents=True)
     metadata = canonical_metadata().as_bytes()
-    wheel = dist / "ml4t_data-1.2.3-py3-none-any.whl"
+    wheel = dist / "ml4t_data-0.1.23-py3-none-any.whl"
     with zipfile.ZipFile(wheel, "w") as archive:
-        archive.writestr("ml4t_data-1.2.3.dist-info/METADATA", metadata)
-    sdist = dist / "ml4t_data-1.2.3.tar.gz"
+        archive.writestr("ml4t_data-0.1.23.dist-info/METADATA", metadata)
+    sdist = dist / "ml4t_data-0.1.23.tar.gz"
     with tarfile.open(sdist, "w:gz") as archive:
-        info = tarfile.TarInfo("ml4t_data-1.2.3/PKG-INFO")
+        info = tarfile.TarInfo("ml4t_data-0.1.23/PKG-INFO")
         info.size = len(metadata)
         archive.addfile(info, io.BytesIO(metadata))
 
@@ -112,8 +120,8 @@ def test_metadata_validation_detects_identity_drift() -> None:
 
 def published_fixture() -> tuple[dict, dict, dict]:
     artifacts = [
-        {"filename": "ml4t_data-1.2.3-py3-none-any.whl", "sha256": "b" * 64},
-        {"filename": "ml4t_data-1.2.3.tar.gz", "sha256": "c" * 64},
+        {"filename": "ml4t_data-0.1.23-py3-none-any.whl", "sha256": "b" * 64},
+        {"filename": "ml4t_data-0.1.23.tar.gz", "sha256": "c" * 64},
     ]
     manifest = {
         "schema_version": 1,

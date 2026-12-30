@@ -54,7 +54,7 @@ def test_publish_uses_only_the_validated_package_directory() -> None:
         "compatibility",
         "quality",
     ]
-    assert publish["needs"] == ["preflight", "documentation"]
+    assert publish["needs"] == ["preflight", "build"]
     assert publish["environment"] == "pypi"
     assert publish["permissions"] == {"contents": "read", "id-token": "write"}
 
@@ -73,6 +73,20 @@ def test_publish_uses_only_the_validated_package_directory() -> None:
     )
     assert create_step["env"]["GH_TOKEN"] == "${{ github.token }}"
     assert "candidate/candidate.json" in create_step["run"]
+
+
+def test_maintenance_release_leaves_the_current_release_in_place() -> None:
+    """Prevents: a 0.1.x release replacing the website's documentation of the current version, or
+    GitHub showing it as the latest release."""
+    release = _load("release.yml")
+
+    assert "DOCS_DEPLOY_KEY" not in yaml.safe_dump(release)
+    create_step = next(
+        step
+        for step in release["jobs"]["github-release"]["steps"]
+        if step.get("name") == "Create release from the published candidate"
+    )
+    assert "--latest=false" in create_step["run"]
 
 
 def test_compatibility_checkout_fetches_release_tags() -> None:
