@@ -8,7 +8,7 @@ on:
         required: true
         type: string
       candidate-sha:
-        description: Full commit SHA currently at the tip of main
+        description: Full commit SHA currently at the tip of 0.1.x
         required: true
         type: string
 
@@ -27,7 +27,7 @@ env:
 
 jobs:
   preflight:
-    name: Validate Unpublished Main Candidate
+    name: Validate Unpublished Maintenance Candidate
     runs-on: ubuntu-latest
     outputs:
       commit: ${{ steps.identity.outputs.commit }}
@@ -39,8 +39,8 @@ jobs:
           ref: ${{ inputs.candidate-sha }}
           fetch-depth: 0
           persist-credentials: false
-      - name: Fetch current main without tags
-        run: git fetch origin main --no-tags
+      - name: Fetch the current maintenance branch without tags
+        run: git fetch origin +refs/heads/0.1.x:refs/remotes/origin/0.1.x --no-tags
       - name: Check candidate identity and public version absence
         env:
           GITHUB_TOKEN: ${{ github.token }}
@@ -186,58 +186,9 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
-  documentation:
-    name: Deploy and Verify Qualified Documentation
-    needs: [preflight, build]
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ needs.preflight.outputs.commit }}
-          persist-credentials: false
-      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
-        with:
-          name: docs-${{ needs.preflight.outputs.commit }}
-          path: candidate-site/
-      - name: Verify documentation before deployment
-        run: >-
-          python scripts/verify_documentation_identity.py
-          --site candidate-site
-          --expected-library data
-          --expected-version "${{ needs.preflight.outputs.version }}"
-          --expected-commit "${{ needs.preflight.outputs.commit }}"
-      - name: Require documentation deploy credentials
-        env:
-          DOCS_DEPLOY_KEY: ${{ secrets.DOCS_DEPLOY_KEY }}
-        run: test -n "$DOCS_DEPLOY_KEY"
-      - name: Deploy the qualified documentation artifact
-        uses: cpina/github-action-push-to-another-repository@55306faa4ed53b815ae49e564af8cfb359d32ae2 # v1.7.3
-        env:
-          SSH_DEPLOY_KEY: ${{ secrets.DOCS_DEPLOY_KEY }}
-        with:
-          source-directory: candidate-site/
-          destination-github-username: ml4t
-          destination-repository-name: website
-          target-directory: static/docs/data/
-          target-branch: main
-          commit-message: "docs(data): release ${{ needs.preflight.outputs.version }} from ${{ needs.preflight.outputs.commit }}"
-          user-name: ml4t-bot
-          user-email: bot@ml4trading.io
-      - name: Verify deployed documentation identity
-        run: >-
-          python scripts/verify_documentation_identity.py
-          --url https://www.ml4trading.io/docs/data/
-          --url https://www.ml4trading.io/docs/data/api/
-          --url https://www.ml4trading.io/docs/data/providers/
-          --expected-library data
-          --expected-version "${{ needs.preflight.outputs.version }}"
-          --expected-commit "${{ needs.preflight.outputs.commit }}"
-          --attempts 24
-          --delay 10
-
   publish:
     name: Publish Exact Candidate to PyPI
-    needs: [preflight, documentation]
+    needs: [preflight, build]
     runs-on: ubuntu-latest
     environment: pypi
     permissions:
@@ -283,10 +234,12 @@ jobs:
           candidate/dist/* candidate/candidate.json
           --repo "${{ github.repository }}"
           --target "${{ needs.preflight.outputs.commit }}"
+          --latest=false
+          --notes-start-tag v0.1.8
           --generate-notes
 
   post-publication:
-    name: Verify Package, Release, and Documentation
+    name: Verify Package and Release
     needs: [preflight, github-release]
     runs-on: ubuntu-latest
     permissions:
@@ -315,13 +268,3 @@ jobs:
           uv venv --python 3.12 .release-venv
           uv pip install --python .release-venv/bin/python "ml4t-data==${{ needs.preflight.outputs.version }}"
           .release-venv/bin/python scripts/run_readme_quickstart.py
-      - name: Recheck deployed documentation identity
-        run: >-
-          python scripts/verify_documentation_identity.py
-          --url https://www.ml4trading.io/docs/data/
-          --url https://www.ml4trading.io/docs/data/api/
-          --expected-library data
-          --expected-version "${{ needs.preflight.outputs.version }}"
-          --expected-commit "${{ needs.preflight.outputs.commit }}"
-          --attempts 6
-          --delay 10

@@ -45,7 +45,7 @@ def test_release_preflight_requires_exact_unpublished_main_candidate() -> None:
             candidate_sha=COMMIT,
             checked_out_sha=COMMIT,
             workflow_sha=COMMIT,
-            main_sha=COMMIT,
+            branch_sha=COMMIT,
             publication=PublicationState(False, False, False),
         )
         == []
@@ -55,7 +55,7 @@ def test_release_preflight_requires_exact_unpublished_main_candidate() -> None:
         candidate_sha=COMMIT,
         checked_out_sha="c" * 40,
         workflow_sha="d" * 40,
-        main_sha="e" * 40,
+        branch_sha="e" * 40,
         publication=PublicationState(True, True, True),
     )
     assert len(failures) == 6

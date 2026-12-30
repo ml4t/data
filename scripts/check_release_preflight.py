@@ -13,6 +13,7 @@ from dataclasses import dataclass
 
 from packaging.version import InvalidVersion, Version
 
+RELEASE_BRANCH = "0.1.x"
 COMMIT_PATTERN = re.compile(r"[0-9a-f]{40}")
 
 
@@ -48,7 +49,7 @@ def preflight_failures(
     candidate_sha: str,
     checked_out_sha: str,
     workflow_sha: str,
-    main_sha: str,
+    branch_sha: str,
     publication: PublicationState,
 ) -> list[str]:
     """Return every condition that makes publication unsafe."""
@@ -61,8 +62,8 @@ def preflight_failures(
         failures.append("checked-out commit differs from the requested candidate")
     if workflow_sha != candidate_sha:
         failures.append("workflow revision differs from the requested candidate")
-    if main_sha != candidate_sha:
-        failures.append("candidate commit is not the current origin/main revision")
+    if branch_sha != candidate_sha:
+        failures.append(f"candidate commit is not the current origin/{RELEASE_BRANCH} revision")
     if publication.git_tag:
         failures.append(f"Git tag v{version} already exists")
     if publication.github_release:
@@ -121,7 +122,7 @@ def main() -> int:
         candidate_sha=args.candidate_sha,
         checked_out_sha=_git_output("rev-parse", "HEAD"),
         workflow_sha=args.workflow_sha,
-        main_sha=_git_output("rev-parse", "refs/remotes/origin/main"),
+        branch_sha=_git_output("rev-parse", f"refs/remotes/origin/{RELEASE_BRANCH}"),
         publication=publication_state(args.repository, args.version),
     )
     print(f"release preflight: {'PASS' if not failures else 'FAIL'}")
